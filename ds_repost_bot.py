@@ -2,41 +2,112 @@ import discord
 from discord import Message
 import os
 import re
-import io
 from dotenv import load_dotenv
 
-# Set up the intents
-intents = discord.Intents.default()
-intents.message_content = True  # Must be enabled in Dev Portal
+# Set up only the intents this bot actually uses
+intents = discord.Intents(
+    guilds=True,
+    members=True,          # Must be enabled in Dev Portal (Server Members Intent)
+    guild_messages=True,
+    message_content=True,  # Must be enabled in Dev Portal
+)
 
 # ==========================================
-# CONSTANTS & HELPER FUNCTIONS
+# CONSTANTS & CONFIG (Single Source of Truth)
 # ==========================================
 BLUR_ROLE_ID = 1573815516982935692
+
+# Role ID for Boy Lover ("Yaoi & Boys")
+BOY_LOVER_ROLE_ID = 1575135768316477472
+
+# Optional: If you create a separate "Girl Lover" role later, put its ID here.
+# If left as None, anyone WITHOUT BOY_LOVER_ROLE_ID is treated as liking girls.
+GIRL_LOVER_ROLE_ID: int | None = None
+
+# Emojis that mark a post as Boy Lover
+BOY_EMOJIS = {"♂️"}  # :male_sign:
+
+# Format: (Label, Role ID) OR (Label, Role ID, Emoji)
+ROLE_CATEGORIES = {
+    "games": {
+        "title": "🎮 Games",
+        "placeholder": "Choose what games you're interested in...",
+        "roles": [
+            ("Blue Archive", "1572323433960702153"),
+            ("Fate Series", "1557308005735727164"),
+            ("Pokemon", "1558776797141925978"),
+            ("Umamusume", "1575135905134682143"),
+            ("Zenless Zone Zero", "1532406509810487439"),
+        ],
+    },
+    "kinks": {
+        "title": "🎀 Kinks",
+        "placeholder": "Choose your interests...",
+        "roles": [
+            ("Armpits", "1576483358278688919", "🕳️"),
+            ("Blowjob", "1576483438100353109", "🌬️"),
+            ("Feet", "1576446897265188944", "🦶"),
+            ("Furry", "1573814780089733234", "🐾"),
+            ("Futanari", "1566145637270167632", "🍆"),
+            ("Glasses", "1575291858102394950", "👓"),
+            ("Guro & Ryona", "1573815516982935692", "🩸"),
+            ("Lolicon", "1569713677215469662", "🍭"),
+            ("Muscular & Athletic", "1576483708783829023", "💪"),
+            ("Paizuri & Naizuri", "1575368350509305926", "🍒"),
+            ("Shortstacks", "1575369174266548344", "📏"),
+            ("Yaoi & Boys", "1575135768316477472", "♂️"),
+            ("Yuri", "1526456128458985542", "🌸"),
+        ],
+    },
+    "music": {
+        "title": "🎵 Music",
+        "placeholder": "Choose your favorite genres...",
+        "roles": [
+            ("Vocaloid", "1573812371137372170"),
+            ("R&B", "1573812584446955681"),
+            ("Rock", "1573812659319742605"),
+        ],
+    },
+}
+
+
+def _parse_role(entry: tuple) -> tuple[str, str, str | None]:
+    if len(entry) == 3:
+        return entry[0], entry[1], entry[2]
+    return entry[0], entry[1], None
+
+
+# Auto-built from ROLE_CATEGORIES (excludes BOY_LOVER_ROLE_ID since BOY_EMOJIS handles it)
+EMOJI_TRAIT_MAP: dict[str, int] = {
+    emoji: int(rid)
+    for cat in ROLE_CATEGORIES.values()
+    for _, rid, emoji in map(_parse_role, cat["roles"])
+    if emoji and int(rid) != BOY_LOVER_ROLE_ID
+}
 
 # Single source of truth for which domains trigger a repost
 SOCIAL_LINK_RE = re.compile(
     r'https?://(?:www\.)?(twitter\.com|x\.com|tiktok\.com|instagram\.com)'
 )
 
+
+# ==========================================
+# HELPER FUNCTIONS
+# ==========================================
 def fix_social_links(text: str) -> str:
     """Finds social media links and replaces them with embedding-friendly domains."""
-    # Twitter / X
     text = re.sub(r'https?://(?:www\.)?(twitter\.com|x\.com)', 'https://cunnyx.com', text)
-    # TikTok
     text = re.sub(r'https?://(?:www\.)?(tiktok\.com)', 'https://tnktok.com', text)
-    # Instagram
     text = re.sub(r'https?://(?:www\.)?(instagram\.com)', 'https://toinstagram.com', text)
     return text
 
+
 def _is_link_spoilered(text: str, match: re.Match) -> bool:
     """True if the given URL match sits entirely inside a ||...|| spoiler region."""
-    # The link must start inside an open spoiler (odd number of '||' before it)...
     if text[:match.start()].count("||") % 2 != 1:
         return False
-    # ...and a closing '||' must appear after it. URLs never contain '||',
-    # so any '||' after the match's end closes the current spoiler.
     return "||" in text[match.end():]
+
 
 def all_social_links_spoilered(text: str) -> bool:
     """
@@ -48,125 +119,307 @@ def all_social_links_spoilered(text: str) -> bool:
         return False
     return all(_is_link_spoilered(text, m) for m in matches)
 
+
 def is_keto(message: Message) -> bool:
     """True if the message was authored by the Keto bot."""
     if not message.author.bot:
         return False
-    # Preferred: set KETO_BOT_ID in .env for a 100 % reliable match
     keto_id = int(os.getenv("KETO_BOT_ID", "0") or 0)
     if keto_id:
         return message.author.id == keto_id
-    # Fallback: match by bot username
     return "keto" in message.author.name.lower()
 
-async def assign_role(interaction: discord.Interaction, role_id_str: str):
-    try:
-        role_id = int(role_id_str)
-        if interaction.guild is None:
-            await interaction.response.send_message("❌ This command can only be used in a server.", ephemeral=True)
-            return
 
-        role = interaction.guild.get_role(role_id)
-        if not role:
-            await interaction.response.send_message("❌ Error: Role not found. Please check the Role ID in the code.", ephemeral=True)
+def _normalize_emoji(text: str) -> str:
+    """Strips invisible variation selectors so emojis match reliably."""
+    return text.replace("\ufe0f", "")
+
+
+async def handle_emoji_tags(message: Message):
+    if message.guild is None or message.author.bot:
+        return
+
+    # Only read everything AFTER "!t"
+    match = re.search(r'(?:^|\s)!t(?:\s+(.*))?$', message.content, re.IGNORECASE | re.DOTALL)
+    if not match or not match.group(1):
+        return
+
+    norm_content = _normalize_emoji(match.group(1))
+
+    is_boy_post = any(_normalize_emoji(e) in norm_content for e in BOY_EMOJIS)
+    matched_trait_ids = {
+        role_id
+        for emoji, role_id in EMOJI_TRAIT_MAP.items()
+        if _normalize_emoji(emoji) in norm_content
+    }
+
+    # No valid tag emojis found -> do nothing
+    if not matched_trait_ids and not is_boy_post:
+        return
+
+    members_to_ping: list[discord.Member] = []
+
+    for member in message.guild.members:
+        if member.bot or member.id == message.author.id:
+            continue
+
+        member_role_ids = {r.id for r in member.roles}
+
+        # 1. Check gender preference
+        if is_boy_post:
+            if BOY_LOVER_ROLE_ID not in member_role_ids:
+                continue
+        else:
+            if GIRL_LOVER_ROLE_ID is not None:
+                if GIRL_LOVER_ROLE_ID not in member_role_ids:
+                    continue
+            else:
+                if BOY_LOVER_ROLE_ID in member_role_ids:
+                    continue
+
+        # 2. Check trait roles (if any trait emojis were used)
+        if matched_trait_ids and not (member_role_ids & matched_trait_ids):
+            continue
+
+        members_to_ping.append(member)
+
+    if not members_to_ping:
+        return
+
+    # Send mentions in chunks to stay safely under Discord's 2000-char limit
+    mentions = [m.mention for m in members_to_ping]
+    chunk_size = 70
+    allowed = discord.AllowedMentions(users=True, roles=False, everyone=False)
+
+    for i in range(0, len(mentions), chunk_size):
+        chunk = " ".join(mentions[i : i + chunk_size])
+        await message.reply(chunk, allowed_mentions=allowed, mention_author=False)
+
+
+# ==========================================
+# MULTI-SELECT ROLE VIEW & MAIN MENU
+# ==========================================
+class RoleMultiSelectView(discord.ui.View):
+    def __init__(self, category_key: str, member: discord.Member):
+        super().__init__(timeout=300)
+        self.category = ROLE_CATEGORIES[category_key]
+        current_role_ids = {r.id for r in member.roles}
+
+        options = [
+            discord.SelectOption(
+                label=label,
+                value=rid,
+                emoji=emoji,
+                default=(int(rid) in current_role_ids),
+            )
+            for label, rid, emoji in map(_parse_role, self.category["roles"])
+        ]
+
+        # Track currently staged selections (starts with roles the user already has)
+        self.selected_values: set[str] = {opt.value for opt in options if opt.default}
+
+        self.role_select = discord.ui.Select(
+            placeholder=self.category["placeholder"],
+            min_values=0,
+            max_values=len(options),
+            options=options,
+        )
+        self.role_select.callback = self.on_select
+        self.add_item(self.role_select)
+
+    def build_content(self) -> str:
+        selected_names = [
+            label for label, rid, _ in map(_parse_role, self.category["roles"])
+            if rid in self.selected_values
+        ]
+        summary = ", ".join(f"**{name}**" for name in selected_names) if selected_names else "*None*"
+        return (
+            f"**{self.category['title']}**\n"
+            "Select all roles you want from the dropdown below, then click **Confirm**.\n"
+            "*(Unchecking a role you already have will remove it.)*\n\n"
+            f"**Currently selected:** {summary}"
+        )
+
+    async def on_select(self, interaction: discord.Interaction):
+        self.selected_values = set(self.role_select.values)
+        for opt in self.role_select.options:
+            opt.default = opt.value in self.selected_values
+
+        await interaction.response.edit_message(content=self.build_content(), view=self)
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success, emoji="✅", row=1)
+    async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.edit_message(
+                content="❌ This menu can only be used in a server.", view=None
+            )
             return
 
         member = interaction.user
-        await member.add_roles(role) # type: ignore
-        await interaction.response.edit_message(content=f"✅ You have been given the **{role.name}** role!", view=None)
-        
-    except ValueError:
-        await interaction.response.send_message("❌ Error: The Role ID in the code is invalid (not a number).", ephemeral=True)
-    except discord.Forbidden:
-        await interaction.response.send_message("❌ I don't have permission to give you this role. Make sure my bot role is higher in the Role settings.", ephemeral=True)
+        guild = interaction.guild
 
-# ==========================================
-# BRANCH 1: GAMES
-# ==========================================
-class GamesView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
+        category_role_ids = {int(rid) for _, rid, _ in map(_parse_role, self.category["roles"])}
+        target_ids = {int(rid) for rid in self.selected_values}
+        current_ids = {r.id for r in member.roles}
 
-    @discord.ui.select(
-        placeholder="Choose what games you're interested in...",
-        options=[
-            discord.SelectOption(label="Blue Archive", value="1572323433960702153"),
-            discord.SelectOption(label="Fate Series", value="1557308005735727164"),
-            discord.SelectOption(label="Pokemon", value="1558776797141925978"),
-            discord.SelectOption(label="Umamusume", value="1575135905134682143"),
-            discord.SelectOption(label="Zenless Zone Zero", value="1532406509810487439")
-        ]
-    )
-    async def select_callback(self, interaction: discord.Interaction, select: discord.ui.Select):
-        await assign_role(interaction, select.values[0])
+        to_add_ids = target_ids - current_ids
+        to_remove_ids = (category_role_ids - target_ids) & current_ids
 
-# ==========================================
-# BRANCH 2: KINKS
-# ==========================================
-class KinksView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
+        roles_to_add = [r for rid in to_add_ids if (r := guild.get_role(rid)) is not None]
+        roles_to_remove = [r for rid in to_remove_ids if (r := guild.get_role(rid)) is not None]
+        missing_count = (len(to_add_ids) - len(roles_to_add)) + (len(to_remove_ids) - len(roles_to_remove))
 
-    @discord.ui.select(
-        placeholder="Choose your interests...",
-        options=[
-            discord.SelectOption(label="Futanari", value="1566145637270167632"),
-            discord.SelectOption(label="Furry", value="1573814780089733234"),
-            discord.SelectOption(label="Glasses Girls", value="1575291858102394950"),
-            discord.SelectOption(label="Guro & Ryona", value="1573815516982935692"),
-            discord.SelectOption(label="Lolicon", value="1569713677215469662"),
-            discord.SelectOption(label="Paizuri & Naizuri", value="1575368350509305926"),
-            discord.SelectOption(label="Shortstacks", value="1575369174266548344"),
-            discord.SelectOption(label="Yaoi & Boys", value="1575135768316477472"),
-            discord.SelectOption(label="Yuri", value="1526456128458985542")
-        ]
-    )
-    async def select_callback(self, interaction: discord.Interaction, select: discord.ui.Select):
-        await assign_role(interaction, select.values[0])
+        if not roles_to_add and not roles_to_remove:
+            msg = "ℹ️ No role changes were made."
+            if missing_count:
+                msg += " (Some configured Role IDs were not found on the server.)"
+            await interaction.response.edit_message(content=msg, view=None)
+            return
 
-# ==========================================
-# BRANCH 3: MUSIC
-# ==========================================
-class MusicView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
+        try:
+            if roles_to_add:
+                await member.add_roles(*roles_to_add, reason="Role selection menu")
+            if roles_to_remove:
+                await member.remove_roles(*roles_to_remove, reason="Role selection menu")
+        except discord.Forbidden:
+            await interaction.response.edit_message(
+                content="❌ I don't have permission to update one or more of these roles. Make sure my bot role is higher in the Role settings.",
+                view=None,
+            )
+            return
+        except discord.HTTPException as e:
+            await interaction.response.edit_message(
+                content=f"❌ Failed to update roles: {e}", view=None
+            )
+            return
 
-    @discord.ui.select(
-        placeholder="Choose your favorite genres...",
-        options=[
-            discord.SelectOption(label="Vocaloid", value="1573812371137372170"),
-            discord.SelectOption(label="R&B", value="1573812584446955681"),
-            discord.SelectOption(label="Rock", value="1573812659319742605")
-        ]
-    )
-    async def select_callback(self, interaction: discord.Interaction, select: discord.ui.Select):
-        await assign_role(interaction, select.values[0])
+        lines = [f"✅ Updated your **{self.category['title']}** roles!"]
+        if roles_to_add:
+            lines.append("➕ **Added:** " + ", ".join(f"**{r.name}**" for r in roles_to_add))
+        if roles_to_remove:
+            lines.append("➖ **Removed:** " + ", ".join(f"**{r.name}**" for r in roles_to_remove))
+        if missing_count:
+            lines.append("⚠️ Some configured Role IDs could not be found on the server.")
 
-# ==========================================
-# MAIN MENU
-# ==========================================
+        await interaction.response.edit_message(content="\n".join(lines), view=None)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary, emoji="✖️", row=1)
+    async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(content="❌ Role selection cancelled.", view=None)
+
+
 class MainRoleMenuView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Games", style=discord.ButtonStyle.primary, emoji="🎮")
+    async def _open_category(self, interaction: discord.Interaction, category_key: str):
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "❌ This command can only be used in a server.", ephemeral=True
+            )
+            return
+
+        view = RoleMultiSelectView(category_key, interaction.user)
+        await interaction.response.send_message(
+            content=view.build_content(), view=view, ephemeral=True
+        )
+
+    @discord.ui.button(
+        label="Games", style=discord.ButtonStyle.primary, emoji="🎮", custom_id="role_menu:games"
+    )
     async def games_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message("Please select your game:", view=GamesView(), ephemeral=True)
+        await self._open_category(interaction, "games")
 
-    @discord.ui.button(label="Kinks", style=discord.ButtonStyle.danger, emoji="🎀")
+    @discord.ui.button(
+        label="Kinks", style=discord.ButtonStyle.danger, emoji="🎀", custom_id="role_menu:kinks"
+    )
     async def kinks_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message("Please select your interest:", view=KinksView(), ephemeral=True)
+        await self._open_category(interaction, "kinks")
 
-    @discord.ui.button(label="Music", style=discord.ButtonStyle.success, emoji="🎵")
+    @discord.ui.button(
+        label="Music", style=discord.ButtonStyle.success, emoji="🎵", custom_id="role_menu:music"
+    )
     async def music_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_message("Please select your music genre:", view=MusicView(), ephemeral=True)
+        await self._open_category(interaction, "music")
+
+    @discord.ui.button(
+        label="Info", style=discord.ButtonStyle.secondary, emoji="ℹ️", custom_id="role_menu:info"
+    )
+    async def info_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "❌ This command can only be used in a server.", ephemeral=True
+            )
+            return
+
+        guild = interaction.guild
+        member_role_ids = {r.id for r in interaction.user.roles}
+
+        code_names = {
+            int(rid): label
+            for cat in ROLE_CATEGORIES.values()
+            for label, rid, _ in map(_parse_role, cat["roles"])
+        }
+
+        # Combine Boy Lover + all emoji-mapped trait roles
+        all_entries: list[tuple[int, str]] = [
+            (BOY_LOVER_ROLE_ID, " / ".join(sorted(BOY_EMOJIS)))
+        ] + [(role_id, emoji) for emoji, role_id in EMOJI_TRAIT_MAP.items()]
+
+        your_lines: list[str] = []
+        other_lines: list[str] = []
+
+        for role_id, emoji_display in all_entries:
+            code_name = code_names.get(role_id)
+            role = guild.get_role(role_id)
+            server_name = role.name if role else None
+
+            if code_name and server_name and code_name.lower() != server_name.lower():
+                display_name = f"**{code_name}** ({server_name})"
+            elif code_name or server_name:
+                display_name = f"**{code_name or server_name}**"
+            else:
+                display_name = f"**Role {role_id}**"
+
+            line = f"{emoji_display} — {display_name}"
+
+            if role_id in member_role_ids:
+                your_lines.append(f"✅ {line}")
+            else:
+                other_lines.append(line)
+
+        embed = discord.Embed(
+            title="ℹ️ Emoji Tag Guide",
+            description=(
+                "Use `!t` followed by emojis to ping matching members.\n"
+                "Posts default to **girl lovers** unless you include `♂️`."
+            ),
+            color=discord.Color.blurple(),
+        )
+        embed.add_field(
+            name="⭐ Your Roles",
+            value="\n".join(your_lines) if your_lines else "*You don't have any tag roles yet.*",
+            inline=False,
+        )
+        embed.add_field(
+            name="📋 Other Tag Roles",
+            value="\n".join(other_lines) if other_lines else "*You have all tag roles!*",
+            inline=False,
+        )
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
 
 # ==========================================
 # MAIN BOT CLASS
 # ==========================================
 class MyClient(discord.Client):
+    async def setup_hook(self):
+        # Keeps !roles buttons working across bot restarts
+        self.add_view(MainRoleMenuView())
+
     async def on_ready(self):
-        print(f'Logged in as {self.user} (ID: {self.user.id})')
+        print(f'Logged in as {self.user} (ID: {self.user.id})') # type: ignore
         print('------')
 
     async def on_message(self, message: Message):
@@ -174,7 +427,7 @@ class MyClient(discord.Client):
             return
 
         # ==========================================
-        # 0. DELETE ANY KETO REPLY to a @Guro & Ryona message
+        # 0. HANDLE KETO REPLIES
         # ==========================================
         if is_keto(message):
             if message.reference and message.reference.message_id:
@@ -183,10 +436,8 @@ class MyClient(discord.Client):
                 except (discord.NotFound, discord.HTTPException) as e:
                     print(f"Keto reply: could not fetch referenced message: {e}")
                     return
+
                 if any(r.id == BLUR_ROLE_ID for r in ref.role_mentions):
-                    # NEW: if the user already spoilered every link themselves,
-                    # treat the referenced message as if the blur role weren't
-                    # mentioned at all — leave Keto's reply alone.
                     if all_social_links_spoilered(ref.content):
                         return
                     try:
@@ -196,22 +447,39 @@ class MyClient(discord.Client):
                         print("Missing 'Manage Messages' to delete Keto's reply.")
                     except discord.HTTPException as e:
                         print(f"Failed to delete Keto's reply: {e}")
-            # Never let other handlers process Keto's own output
+                    return
+
+                # If "!unhid" is in the original message, delete Keto's reply and keep the original embed
+                if "!unhid" in ref.content.lower():
+                    try:
+                        await message.delete()
+                        print("Deleted Keto's reply due to !unhid.")
+                    except discord.Forbidden:
+                        print("Missing 'Manage Messages' to delete Keto's reply.")
+                    except discord.HTTPException as e:
+                        print(f"Failed to delete Keto's reply: {e}")
+                    return
+
+                # Otherwise, unembed the message Keto replied to
+                if not ref.flags.suppress_embeds:
+                    try:
+                        await ref.edit(suppress=True)
+                    except discord.Forbidden:
+                        print("Missing 'Manage Messages' to unembed target message.")
+                    except discord.HTTPException as e:
+                        print(f"Failed to unembed target message: {e}")
             return
 
         content_lower = message.content.lower()
 
-        # Define our checks
         has_blur_role = any(role.id == BLUR_ROLE_ID for role in message.role_mentions)
         has_social_link = bool(SOCIAL_LINK_RE.search(message.content))
         links_all_spoilered = all_social_links_spoilered(message.content)
 
         # ==========================================
-        # 1. HANDLE SOCIAL LINKS (Only when Guro & Ryona role is tagged
-        #    AND the user hasn't already spoilered the link(s) themselves)
+        # 1. HANDLE SOCIAL LINKS (Text-only, no file downloads)
         # ==========================================
         if has_social_link and has_blur_role and not links_all_spoilered:
-            # Suppress the original embed (Requires Manage Messages)
             try:
                 await message.edit(suppress=True)
             except discord.Forbidden:
@@ -223,7 +491,6 @@ class MyClient(discord.Client):
             role = message.guild.get_role(BLUR_ROLE_ID)
             role_name = role.name if role else "Sensitive Content"
 
-            # Wrapping the link in || spoiler tags usually blurs the embed
             repost_text = (
                 f"⚠️ **{message.author.display_name} triggered `{role_name}`:**\n"
                 f"||{fixed_content}||"
@@ -232,31 +499,7 @@ class MyClient(discord.Client):
             return
 
         # ==========================================
-        # 2. HANDLE BLUR ROLE (For direct image attachments)
-        # ==========================================
-        if has_blur_role and message.attachments:
-            images = [a for a in message.attachments if a.content_type and a.content_type.startswith('image/')]
-            
-            if images:
-                spoiled_files = []
-                for img in images:
-                    img_bytes = await img.read()
-                    spoiled_files.append(discord.File(io.BytesIO(img_bytes), filename=img.filename, spoiler=True))
-                
-                try:
-                    await message.delete()
-                except discord.Forbidden:
-                    pass # We'll just repost it anyway
-                
-                role = message.guild.get_role(BLUR_ROLE_ID)
-                role_name = role.name if role else "Sensitive Content"
-                
-                warning = f"⚠️ **{message.author.mention} triggered the `{role_name}` role.**\n"
-                await message.channel.send(content=warning, files=spoiled_files)
-                return 
-
-        # ==========================================
-        # 3. COMMANDS (!roles and !relay)
+        # 2. COMMANDS (!roles, !t emoji tags, and !relay)
         # ==========================================
         if content_lower.startswith("!roles"):
             embed = discord.Embed(
@@ -265,11 +508,12 @@ class MyClient(discord.Client):
                 color=discord.Color.blue()
             )
             await message.channel.send(embed=embed, view=MainRoleMenuView())
-            return 
+            return
 
         is_command = "relay" in content_lower and (self.user.mentioned_in(message) or content_lower.startswith("!relay")) # type: ignore
 
         if not is_command:
+            await handle_emoji_tags(message)
             return
 
         if not message.reference:
@@ -309,21 +553,19 @@ class MyClient(discord.Client):
             return
 
         jump_link = f"➡️ **[Jump to original message]({replied_message.jump_url})**"
-        relay_text = f"**Relayed from {replied_message.author.display_name}:**\n{jump_link}\n\n{content}"
+        if content:
+            body = content
+            if attachments:
+                body += "\n*(+ attachment(s) in original message)*"
+        else:
+            body = "*(Attachment(s) only — click the jump link above to view)*"
 
-        files_to_send = []
-        for attachment in attachments:
-            try:
-                file = await attachment.to_file()
-                files_to_send.append(file)
-            except Exception as e:
-                print(f"Failed to download attachment: {e}")
+        relay_text = f"**Relayed from {replied_message.author.display_name}:**\n{jump_link}\n\n{body}"
 
         try:
             allowed_mentions = discord.AllowedMentions(everyone=False, users=False, roles=False)
             await target_thread.send(
-                content=relay_text, 
-                files=files_to_send, 
+                content=relay_text,
                 allowed_mentions=allowed_mentions
             )
             await message.add_reaction("✅")
@@ -331,6 +573,7 @@ class MyClient(discord.Client):
             await message.reply("I do not have permission to send messages in that target thread.")
         except Exception as e:
             await message.reply(f"An error occurred while relaying: {e}")
+
 
 # ==========================================
 # LOAD ENV AND RUN
@@ -341,5 +584,5 @@ TOKEN = os.getenv('DISCORD_TOKEN')
 if TOKEN is None:
     raise ValueError("DISCORD_TOKEN is missing from the .env file")
 
-client = MyClient(intents=intents)
+client = MyClient(intents=intents, max_messages=None)
 client.run(TOKEN)
