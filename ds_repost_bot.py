@@ -189,8 +189,9 @@ async def handle_emoji_tags(message: Message):
 # MULTI-SELECT ROLE VIEW & MAIN MENU
 # ==========================================
 class RoleMultiSelectView(discord.ui.View):
-    def __init__(self, category_key: str, member: discord.Member):
+    def __init__(self, category_key: str, member: discord.Member, interaction: discord.Interaction):
         super().__init__(timeout=300)
+        self.interaction = interaction
         self.category = ROLE_CATEGORIES[category_key]
         current_role_ids = {r.id for r in member.roles}
 
@@ -230,11 +231,21 @@ class RoleMultiSelectView(discord.ui.View):
         )
 
     async def on_select(self, interaction: discord.Interaction):
+        self.interaction = interaction
         self.selected_values = set(self.role_select.values)
         for opt in self.role_select.options:
             opt.default = opt.value in self.selected_values
 
         await interaction.response.edit_message(content=self.build_content(), view=self)
+
+    async def on_timeout(self):
+        try:
+            await self.interaction.edit_original_response(
+                content="⌛ This role menu timed out. Click a button above to open a new one.",
+                view=None,
+            )
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success, emoji="✅", row=1)
     async def confirm_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -308,7 +319,7 @@ class MainRoleMenuView(discord.ui.View):
             )
             return
 
-        view = RoleMultiSelectView(category_key, interaction.user)
+        view = RoleMultiSelectView(category_key, interaction.user, interaction)
         await interaction.response.send_message(
             content=view.build_content(), view=view, ephemeral=True
         )
