@@ -165,19 +165,11 @@ async def handle_emoji_tags(message: Message):
 
         member_role_ids = {r.id for r in member.roles}
 
-        # 1. Check gender preference
-        if is_boy_post:
-            if BOY_LOVER_ROLE_ID not in member_role_ids:
-                continue
-        else:
-            if GIRL_LOVER_ROLE_ID is not None:
-                if GIRL_LOVER_ROLE_ID not in member_role_ids:
-                    continue
-            else:
-                if BOY_LOVER_ROLE_ID in member_role_ids:
-                    continue
+        # If ♂️ is tagged, require Boy Lover role; otherwise everyone is eligible
+        if is_boy_post and BOY_LOVER_ROLE_ID not in member_role_ids:
+            continue
 
-        # 2. Check trait roles (if any trait emojis were used)
+        # Check trait roles (if any trait emojis were used)
         if matched_trait_ids and not (member_role_ids & matched_trait_ids):
             continue
 
