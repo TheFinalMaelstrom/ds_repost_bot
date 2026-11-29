@@ -1,3 +1,4 @@
+import asyncio
 import discord
 from discord import Message
 import os
@@ -19,10 +20,6 @@ BLUR_ROLE_ID = 1573815516982935692
 
 # Role ID for Boy Lover ("Yaoi & Boys")
 BOY_LOVER_ROLE_ID = 1575135768316477472
-
-# Optional: If you create a separate "Girl Lover" role later, put its ID here.
-# If left as None, anyone WITHOUT BOY_LOVER_ROLE_ID is treated as liking girls.
-GIRL_LOVER_ROLE_ID: int | None = None
 
 # Emojis that mark a post as Boy Lover
 BOY_EMOJIS = {"♂️"}  # :male_sign:
@@ -165,7 +162,7 @@ async def handle_emoji_tags(message: Message):
 
         member_role_ids = {r.id for r in member.roles}
 
-        # If ♂️ is tagged, require Boy Lover role; otherwise everyone is eligible
+        # If ♂️ is tagged, require Boy Lover role; otherwise everyone is eligible (assumed bi)
         if is_boy_post and BOY_LOVER_ROLE_ID not in member_role_ids:
             continue
 
@@ -186,6 +183,7 @@ async def handle_emoji_tags(message: Message):
     for i in range(0, len(mentions), chunk_size):
         chunk = f"-# ||{' '.join(mentions[i : i + chunk_size])}||"
         await message.reply(chunk, allowed_mentions=allowed, mention_author=False)
+
 
 # ==========================================
 # MULTI-SELECT ROLE VIEW & MAIN MENU
@@ -405,6 +403,10 @@ class MainRoleMenuView(discord.ui.View):
 # MAIN BOT CLASS
 # ==========================================
 class MyClient(discord.Client):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.action_lock = asyncio.Lock()
+
     async def setup_hook(self):
         # Keeps !roles buttons working across bot restarts
         self.add_view(MainRoleMenuView())
@@ -451,13 +453,16 @@ class MyClient(discord.Client):
                         print(f"Failed to delete Keto's reply: {e}")
                     return
 
-                # Otherwise, unembed the message Keto replied to
-                if not ref.flags.suppress_embeds:
+                # Wait briefly so Discord finishes unfurling and !t tagging finishes first
+                await asyncio.sleep(0.5)
+                async with self.action_lock:
                     try:
-                        await ref.edit(suppress=True)
+                        ref = await message.channel.fetch_message(message.reference.message_id)
+                        if not ref.flags.suppress_embeds:
+                            await ref.edit(suppress=True)
                     except discord.Forbidden:
                         print("Missing 'Manage Messages' to unembed target message.")
-                    except discord.HTTPException as e:
+                    except (discord.NotFound, discord.HTTPException) as e:
                         print(f"Failed to unembed target message: {e}")
             return
 
@@ -504,7 +509,8 @@ class MyClient(discord.Client):
         is_command = "relay" in content_lower and (self.user.mentioned_in(message) or content_lower.startswith("!relay")) # type: ignore
 
         if not is_command:
-            await handle_emoji_tags(message)
+            async with self.action_lock:
+                await handle_emoji_tags(message)
             return
 
         if not message.reference:
