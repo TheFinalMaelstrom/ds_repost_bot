@@ -192,9 +192,8 @@ async def handle_emoji_tags(message: Message):
     allowed = discord.AllowedMentions(users=True, roles=False, everyone=False)
 
     for i in range(0, len(mentions), chunk_size):
-        chunk = " ".join(mentions[i : i + chunk_size])
+        chunk = f"-# ||{' '.join(mentions[i : i + chunk_size])}||"
         await message.reply(chunk, allowed_mentions=allowed, mention_author=False)
-
 
 # ==========================================
 # MULTI-SELECT ROLE VIEW & MAIN MENU
