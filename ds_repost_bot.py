@@ -592,5 +592,20 @@ TOKEN = os.getenv('DISCORD_TOKEN')
 if TOKEN is None:
     raise ValueError("DISCORD_TOKEN is missing from the .env file")
 
-client = MyClient(intents=intents, max_messages=None)
-client.run(TOKEN)
+discord.utils.setup_logging()
+async def main():
+    delay = 30
+    while True:
+        client = MyClient(intents=intents, max_messages=None)
+        try:
+            async with client:
+                await client.start(TOKEN)
+        except discord.HTTPException as e:
+            if e.status == 429:
+                print(f"Rate limited (429) on login. Waiting {delay}s before retrying...")
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300)  # Cap at 5 minutes
+            else:
+                raise
+
+asyncio.run(main())
