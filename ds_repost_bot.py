@@ -87,6 +87,9 @@ SOCIAL_LINK_RE = re.compile(
     r'https?://(?:www\.)?(twitter\.com|x\.com|tiktok\.com|instagram\.com)'
 )
 
+# Matches nickname blacklists like "Maria [-🦶🩸]"
+BLACKLIST_RE = re.compile(r'\[-(.*?)\]')
+
 
 # ==========================================
 # HELPER FUNCTIONS
@@ -154,11 +157,25 @@ async def handle_emoji_tags(message: Message):
     if not matched_trait_ids and not is_boy_post:
         return
 
+    # All tag emojis present in this !t post (normalized)
+    used_emojis = {
+        _normalize_emoji(e)
+        for e in (*EMOJI_TRAIT_MAP.keys(), *BOY_EMOJIS)
+        if _normalize_emoji(e) in norm_content
+    }
+
     members_to_ping: list[discord.Member] = []
 
     for member in message.guild.members:
         if member.bot or member.id == message.author.id:
             continue
+
+        # Skip if any emoji in this post is inside the member's [-...] blacklist
+        bl_matches = BLACKLIST_RE.findall(member.display_name)
+        if bl_matches:
+            bl_text = _normalize_emoji("".join(bl_matches))
+            if any(e in bl_text for e in used_emojis):
+                continue
 
         member_role_ids = {r.id for r in member.roles}
 
@@ -582,7 +599,6 @@ class MyClient(discord.Client):
             await message.reply("I do not have permission to send messages in that target thread.")
         except Exception as e:
             await message.reply(f"An error occurred while relaying: {e}")
-
 
 # ==========================================
 # LOAD ENV AND RUN
