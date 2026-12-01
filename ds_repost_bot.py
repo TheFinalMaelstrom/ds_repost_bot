@@ -149,9 +149,6 @@ async def handle_emoji_tags(message: Message):
     if not match or not match.group(1).strip():
         return
 
-    if not message.guild.chunked:
-        await message.guild.chunk()
-
     norm_content = _normalize_emoji(match.group(1))
 
     is_boy_post = any(_normalize_emoji(e) in norm_content for e in BOY_EMOJIS)
@@ -165,6 +162,13 @@ async def handle_emoji_tags(message: Message):
     if not matched_trait_ids and not is_boy_post:
         return
 
+    # Ensure we have ALL server members (fallback to REST fetch if cache is incomplete)
+    members = list(message.guild.members)
+    if not message.guild.chunked or (
+        message.guild.member_count and len(members) < message.guild.member_count
+    ):
+        members = [m async for m in message.guild.fetch_members(limit=None)]
+
     # All tag emojis present in this !t post (normalized)
     used_emojis = {
         _normalize_emoji(e)
@@ -174,8 +178,12 @@ async def handle_emoji_tags(message: Message):
 
     members_to_ping: list[discord.Member] = []
 
-    for member in message.guild.members:
-        if member.bot or member.id == message.author.id:
+    for member in members:
+        if member.bot:
+            continue
+
+        if member.id == message.author.id:
+            print(f"[!t] Skipped {member.display_name} (author)")
             continue
 
         # Skip if any emoji in this post is inside the member's [-...] blacklist
@@ -183,6 +191,7 @@ async def handle_emoji_tags(message: Message):
         if bl_matches:
             bl_text = _normalize_emoji("".join(bl_matches))
             if any(e in bl_text for e in used_emojis):
+                print(f"[!t] Skipped {member.display_name} (blacklist: {bl_matches})")
                 continue
 
         member_role_ids = {r.id for r in member.roles}
@@ -197,6 +206,11 @@ async def handle_emoji_tags(message: Message):
                 continue
 
         members_to_ping.append(member)
+
+    print(
+        f"[!t] is_boy_post={is_boy_post} | used={used_emojis} | "
+        f"members={len(members)}/{message.guild.member_count} | matched={len(members_to_ping)}"
+    )
 
     if not members_to_ping:
         return
