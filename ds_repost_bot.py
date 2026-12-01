@@ -176,6 +176,9 @@ async def handle_emoji_tags(message: Message):
         if _normalize_emoji(e) in norm_content
     }
 
+    already_pinged_user_ids = {u.id for u in message.mentions}
+    already_pinged_role_ids = {r.id for r in message.role_mentions}
+
     members_to_ping: list[discord.Member] = []
 
     for member in members:
@@ -184,6 +187,10 @@ async def handle_emoji_tags(message: Message):
 
         if member.id == message.author.id:
             print(f"[!t] Skipped {member.display_name} (author)")
+            continue
+
+        if member.id in already_pinged_user_ids:
+            print(f"[!t] Skipped {member.display_name} (already @mentioned)")
             continue
 
         # Skip if any emoji in this post is inside the member's [-...] blacklist
@@ -195,6 +202,10 @@ async def handle_emoji_tags(message: Message):
                 continue
 
         member_role_ids = {r.id for r in member.roles}
+
+        if member_role_ids & already_pinged_role_ids:
+            print(f"[!t] Skipped {member.display_name} (already pinged via @role)")
+            continue
 
         if is_boy_post:
             # Boy posts ping all Boy Lovers regardless of trait roles
