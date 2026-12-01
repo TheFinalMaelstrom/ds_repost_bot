@@ -493,11 +493,15 @@ class MyClient(discord.Client):
                         print(f"Failed to delete Keto's reply: {e}")
                     return
 
-                # If "!u" is in the original message, delete Keto's reply and keep the original embed
-                if re.search(r'(?:^|\s)!u(?:\s|$)', ref.content, re.IGNORECASE):
+                has_unhide_cmd = bool(re.search(r'(?:^|\s)!u(?:\s|$)', ref.content, re.IGNORECASE))
+                link_count = len(re.findall(r'https?://\S+', ref.content))
+
+                # If "!u" is used OR there are 2+ links, delete Keto's reply and keep original embeds
+                if has_unhide_cmd or link_count >= 2:
                     try:
                         await message.delete()
-                        print("Deleted Keto's reply due to !u.")
+                        reason = "!u" if has_unhide_cmd else f"{link_count} links"
+                        print(f"Deleted Keto's reply due to {reason}.")
                     except discord.Forbidden:
                         print("Missing 'Manage Messages' to delete Keto's reply.")
                     except discord.HTTPException as e:
