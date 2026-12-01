@@ -145,9 +145,12 @@ async def handle_emoji_tags(message: Message):
         return
 
     # Only read everything AFTER "!t"
-    match = re.search(r'(?:^|\s)!t(?:\s+(.*))?$', message.content, re.IGNORECASE | re.DOTALL)
-    if not match or not match.group(1):
+    match = re.search(r'(?:^|\s)!t\b(.*)$', message.content, re.IGNORECASE | re.DOTALL)
+    if not match or not match.group(1).strip():
         return
+
+    if not message.guild.chunked:
+        await message.guild.chunk()
 
     norm_content = _normalize_emoji(match.group(1))
 
@@ -476,11 +479,11 @@ class MyClient(discord.Client):
                         print(f"Failed to delete Keto's reply: {e}")
                     return
 
-                # If "!unhid" is in the original message, delete Keto's reply and keep the original embed
-                if "!unhid" in ref.content.lower():
+                # If "!u" is in the original message, delete Keto's reply and keep the original embed
+                if re.search(r'(?:^|\s)!u(?:\s|$)', ref.content, re.IGNORECASE):
                     try:
                         await message.delete()
-                        print("Deleted Keto's reply due to !unhid.")
+                        print("Deleted Keto's reply due to !u.")
                     except discord.Forbidden:
                         print("Missing 'Manage Messages' to delete Keto's reply.")
                     except discord.HTTPException as e:
@@ -605,6 +608,7 @@ class MyClient(discord.Client):
         except Exception as e:
             await message.reply(f"An error occurred while relaying: {e}")
 
+
 # ==========================================
 # LOAD ENV AND RUN
 # ==========================================
@@ -615,6 +619,8 @@ if TOKEN is None:
     raise ValueError("DISCORD_TOKEN is missing from the .env file")
 
 discord.utils.setup_logging()
+
+
 async def main():
     delay = 30
     while True:
@@ -629,5 +635,6 @@ async def main():
                 delay = min(delay * 2, 300)  # Cap at 5 minutes
             else:
                 raise
+
 
 asyncio.run(main())
