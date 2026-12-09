@@ -185,7 +185,7 @@ class TweetArchiveMixin:
             )
 
             sent = await original_msg.reply(
-                content=display_url,
+                content=f"-# {display_url}",
                 allowed_mentions=discord.AllowedMentions.none(),
                 mention_author=False,
                 silent=is_test,
@@ -406,7 +406,7 @@ class TweetArchiveMixin:
         display_url = format_masked_link(1, archive_url, spoiler=should_blur)
 
         sent = await original_msg.reply(
-            content=display_url,
+            content=f"-# {display_url}",
             allowed_mentions=discord.AllowedMentions.none(),
             mention_author=False,
             silent=info.get("is_test", False),

@@ -340,6 +340,7 @@ def build_batch_reply_chunks(
     max_len: int = 1950,
     mention_chunk_size: int = 70,
     sep: str = "\n",
+    line_prefix: str = "",
 ) -> list[str]:
     """
     Packs link items and optional spoilered !t mentions into one reply,
@@ -349,13 +350,13 @@ def build_batch_reply_chunks(
     current = ""
 
     for line in link_lines:
-        candidate = f"{current}{sep}{line}" if current else line
+        candidate = f"{current}{sep}{line}" if current else f"{line_prefix}{line}"
         if len(candidate) <= max_len:
             current = candidate
         else:
             if current:
                 chunks.append(current)
-            current = line
+            current = f"{line_prefix}{line}"
     if current:
         chunks.append(current)
 

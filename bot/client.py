@@ -307,7 +307,7 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
         display_link = format_masked_link(index, fixed_link, spoiler=is_blurred)
 
         sent_msg = await message.reply(
-            content=display_link,
+            content=f"-# {display_link}",
             allowed_mentions=discord.AllowedMentions.none(),
             mention_author=False,
             silent=is_test,
@@ -349,7 +349,7 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
             link_items.append(format_masked_link(idx, fixed_url, spoiler=should_blur))
 
         mentions = [m.mention for m in members_to_ping]
-        chunks = build_batch_reply_chunks(link_items, mentions, sep=" ")
+        chunks = build_batch_reply_chunks(link_items, mentions, sep=" ", line_prefix="-# ")
 
         allowed = (
             discord.AllowedMentions.none()
@@ -410,7 +410,7 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
         display_url = format_masked_link(1, fixed_url, spoiler=should_blur)
 
         mentions = [m.mention for m in members_to_ping]
-        chunks = build_batch_reply_chunks([display_url], mentions)
+        chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
 
         allowed = (
             discord.AllowedMentions.none()
