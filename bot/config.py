@@ -100,17 +100,17 @@ SOCIAL_LINK_RE = re.compile(
 
 # Matches Twitter/X & Twitter-fixer status URLs
 TWEET_URL_RE = re.compile(
-    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|]*',
+    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|)]*',
     re.IGNORECASE,
 )
 
 TWEET_FIXER_URL_RE = re.compile(
-    r'https?://(?:[a-z0-9-]+\.)?(?:fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|]*',
+    r'https?://(?:[a-z0-9-]+\.)?(?:fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|)]*',
     re.IGNORECASE,
 )
 
 # Matches tnktok URLs for 18+ fallback detection
-TNKTOK_URL_RE = re.compile(r'https?://(?:[a-z0-9-]+\.)?tnktok\.com[^\s<>|]*', re.IGNORECASE)
+TNKTOK_URL_RE = re.compile(r'https?://(?:[a-z0-9-]+\.)?tnktok\.com[^\s<>|)]*', re.IGNORECASE)
 
 DISCORDBOT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 BROWSER_UA = (

@@ -25,6 +25,7 @@ from .utils import (
     extract_link_matches,
     extract_links,
     fix_social_links,
+    format_masked_link,
     is_keto,
 )
 
@@ -303,7 +304,7 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
             any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions)
             or _is_link_spoilered(replied_msg.content, picked_match)
         )
-        display_link = f"||{fixed_link}||" if is_blurred else fixed_link
+        display_link = format_masked_link(index, fixed_link, spoiler=is_blurred)
 
         sent_msg = await message.reply(
             content=display_link,
@@ -317,7 +318,8 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
     async def handle_batch_links_message(self, message: Message, is_test: bool = False):
         """
         Suppresses embeds on messages with 2+ links (via logged SuppressionToken),
-        reposts all fixed links in order as a subscript reply, and fuses !t pings.
+        reposts all fixed links in order as compact [1] [2] [3] on one line,
+        and fuses !t pings on a subscript line below.
         """
         link_matches = extract_link_matches(message.content)
         if len(link_matches) < 2:
@@ -341,14 +343,13 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
         else:
             fixed_urls, members_to_ping = await asyncio.gather(_fix_all(), _get_pings())
 
-        link_lines: list[str] = []
-        for fixed_url, (_, url_match) in zip(fixed_urls, link_matches):
+        link_items: list[str] = []
+        for idx, (fixed_url, (_, url_match)) in enumerate(zip(fixed_urls, link_matches), start=1):
             should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
-            display_url = f"||{fixed_url}||" if should_blur else fixed_url
-            link_lines.append(f"-# {display_url}")
+            link_items.append(format_masked_link(idx, fixed_url, spoiler=should_blur))
 
         mentions = [m.mention for m in members_to_ping]
-        chunks = build_batch_reply_chunks(link_lines, mentions)
+        chunks = build_batch_reply_chunks(link_items, mentions, sep=" ")
 
         allowed = (
             discord.AllowedMentions.none()
@@ -373,7 +374,8 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
     async def handle_single_gelbooru_message(self, message: Message, is_test: bool = False):
         """
         Uploads a single-link Gelbooru post to Cloudflare KV via the Worker,
-        replies with the fixed link (+ !t pings), and pairs it with a SuppressionToken.
+        replies with the fixed link as [[1]](url) (+ !t pings), and pairs it
+        with a SuppressionToken.
         """
         link_matches = extract_link_matches(message.content)
         if len(link_matches) != 1:
@@ -405,10 +407,10 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
 
         has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
         should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
-        display_url = f"||{fixed_url}||" if should_blur else fixed_url
+        display_url = format_masked_link(1, fixed_url, spoiler=should_blur)
 
         mentions = [m.mention for m in members_to_ping]
-        chunks = build_batch_reply_chunks([f"-# {display_url}"], mentions)
+        chunks = build_batch_reply_chunks([display_url], mentions)
 
         allowed = (
             discord.AllowedMentions.none()

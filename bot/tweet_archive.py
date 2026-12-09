@@ -19,6 +19,7 @@ from .utils import (
     extract_link_matches,
     extract_links,
     extract_tweet_id,
+    format_masked_link,
 )
 
 
@@ -179,10 +180,12 @@ class TweetArchiveMixin:
                 for u, m in orig_link_matches
                 if extract_tweet_id(u) == tweet_id
             )
-            display_url = f"||{archive_url}||" if (has_blur_role or is_orig_spoilered) else archive_url
+            display_url = format_masked_link(
+                1, archive_url, spoiler=(has_blur_role or is_orig_spoilered)
+            )
 
             sent = await original_msg.reply(
-                content=f"-# {display_url}",
+                content=display_url,
                 allowed_mentions=discord.AllowedMentions.none(),
                 mention_author=False,
                 silent=is_test,
@@ -400,10 +403,10 @@ class TweetArchiveMixin:
             if extract_tweet_id(u) == tweet_id
         )
         should_blur = has_blur_role or is_orig_spoilered
-        display_url = f"||{archive_url}||" if should_blur else archive_url
+        display_url = format_masked_link(1, archive_url, spoiler=should_blur)
 
         sent = await original_msg.reply(
-            content=f"-# {display_url}",
+            content=display_url,
             allowed_mentions=discord.AllowedMentions.none(),
             mention_author=False,
             silent=info.get("is_test", False),

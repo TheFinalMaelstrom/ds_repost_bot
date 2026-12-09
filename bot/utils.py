@@ -89,6 +89,13 @@ def replace_tnktok_with_kktiktok(url: str) -> str:
     )
 
 
+def format_masked_link(index: int, url: str, spoiler: bool = False) -> str:
+    """Formats a URL as [[1]](url), optionally wrapped in spoiler tags."""
+    safe_url = url.replace("(", "%28").replace(")", "%29")
+    masked = f"[[{index}]]({safe_url})"
+    return f"||{masked}||" if spoiler else masked
+
+
 def _is_link_spoilered(text: str, match: re.Match) -> bool:
     """True if the given URL match sits entirely inside a ||...|| spoiler region."""
     if text[:match.start()].count("||") % 2 != 1:
@@ -332,16 +339,17 @@ def build_batch_reply_chunks(
     mentions: list[str],
     max_len: int = 1950,
     mention_chunk_size: int = 70,
+    sep: str = "\n",
 ) -> list[str]:
     """
-    Packs subscript link lines and optional spoilered !t mentions into one reply,
+    Packs link items and optional spoilered !t mentions into one reply,
     always putting the tags on their own subscript line below the links.
     """
     chunks: list[str] = []
     current = ""
 
     for line in link_lines:
-        candidate = f"{current}\n{line}" if current else line
+        candidate = f"{current}{sep}{line}" if current else line
         if len(candidate) <= max_len:
             current = candidate
         else:
