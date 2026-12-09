@@ -15,6 +15,9 @@ intents = discord.Intents(
 # ==========================================
 BLUR_ROLE_ID = 1573815516982935692
 
+# Role ID required to run /prune
+PRUNE_ROLE_ID = 1525930444963451081
+
 # Role ID for Boy Lover ("Yaoi & Boys")
 BOY_LOVER_ROLE_ID = 1575135768316477472
 

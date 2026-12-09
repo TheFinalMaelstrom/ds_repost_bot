@@ -4,10 +4,11 @@ import re
 
 import aiohttp
 import discord
-from discord import Message
+from discord import Message, app_commands
 
 from .config import (
     BLUR_ROLE_ID,
+    PRUNE_ROLE_ID,
     SOCIAL_LINK_RE,
     TWEET_FIXER_URL_RE,
     TWEET_URL_RE,
@@ -24,6 +25,7 @@ from .utils import (
     extract_gelbooru_post_id,
     extract_link_matches,
     extract_links,
+    extract_tweet_id,
     fix_social_links,
     format_masked_link,
     is_keto,
@@ -43,6 +45,52 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
         self._keto_claimed_originals: set[int] = set()
         self._gelbooru_cache: dict[str, tuple[str, float]] = {}
         self._suppression_tokens: dict[int, SuppressionToken] = {}
+        
+        self.tree = app_commands.CommandTree(self)
+        self._register_app_commands()
+
+    def _register_app_commands(self):
+        @self.tree.command(
+            name="prune",
+            description="Prune a Twitter/X link from KV storage immediately.",
+        )
+        @app_commands.describe(link="The Twitter/X link (or /t/<id> archive link) to prune")
+        @app_commands.guild_only()
+        @app_commands.checks.has_role(PRUNE_ROLE_ID)
+        async def prune_command(interaction: discord.Interaction, link: str):
+            cleaned = link.strip("<> \t\n")
+            tweet_id = extract_tweet_id(cleaned)
+            if not tweet_id:
+                m = re.search(r'/t/(\d+)(?:[/?#]|$)', cleaned)
+                if m:
+                    tweet_id = m.group(1)
+
+            if not tweet_id:
+                await interaction.response.send_message(
+                    "❌ Please provide a valid Twitter/X link (e.g. `https://x.com/user/status/123456`).",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True)
+            _, result_msg = await self.prune_archived_tweet(tweet_id)
+            await interaction.followup.send(result_msg, ephemeral=True)
+
+        @prune_command.error
+        async def prune_command_error(
+            interaction: discord.Interaction, error: app_commands.AppCommandError
+        ):
+            if isinstance(error, app_commands.MissingRole):
+                msg = "❌ You don't have the required role to use `/prune`."
+            elif isinstance(error, app_commands.NoPrivateMessage):
+                msg = "❌ This command can only be used inside a server."
+            else:
+                msg = f"❌ An error occurred: {error}"
+
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
 
     async def setup_hook(self):
         connector = aiohttp.TCPConnector(limit=30, ttl_dns_cache=300)
@@ -52,6 +100,11 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
         )
         # Keeps !roles buttons working across bot restarts
         self.add_view(MainRoleMenuView())
+        try:
+            synced = await self.tree.sync()
+            print(f"Synced {len(synced)} slash command(s).")
+        except discord.HTTPException as e:
+            print(f"Failed to sync slash commands: {e}")
 
     async def close(self):
         if self.http_session and not self.http_session.closed:

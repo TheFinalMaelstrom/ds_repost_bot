@@ -46,6 +46,33 @@ class TweetArchiveMixin:
             print(f"[tweet archive] HEAD check failed for {tweet_id}: {e}")
         return None
 
+    async def prune_archived_tweet(self, tweet_id: str) -> tuple[bool, str]:
+        """Immediately deletes an archived tweet + its media from KV storage."""
+        worker_url = os.getenv("GELBOORU_WORKER_URL", "").strip().rstrip("/")
+        if not worker_url or not self.http_session or self.http_session.closed:
+            return False, "❌ `GELBOORU_WORKER_URL` is not configured or HTTP session is unavailable."
+
+        if not await self._get_archived_tweet_url(tweet_id, log_miss=True):
+            return False, f"ℹ️ Tweet `#{tweet_id}` was not found in KV storage."
+
+        try:
+            async with self.http_session.delete(
+                f"{worker_url}/t/{tweet_id}",
+                timeout=aiohttp.ClientTimeout(total=8),
+            ) as resp:
+                body = (await resp.text(errors="ignore")).strip()
+                if 200 <= resp.status < 300:
+                    print(f"[tweet archive][MANUAL-PRUNE] Tweet #{tweet_id} -> deleted ({body})")
+                    detail = f" ({body})" if body else ""
+                    return True, f"✅ Pruned tweet `#{tweet_id}` from KV storage{detail}."
+                if resp.status == 404:
+                    return False, f"ℹ️ Tweet `#{tweet_id}` was not found in KV storage."
+                print(f"[tweet archive][MANUAL-PRUNE-ERR] Tweet #{tweet_id} HTTP {resp.status}: {body}")
+                return False, f"❌ Failed to prune tweet `#{tweet_id}` (HTTP {resp.status}: `{body[:200]}`)."
+        except Exception as e:
+            print(f"[tweet archive][MANUAL-PRUNE-ERR] Tweet #{tweet_id}: {e}")
+            return False, f"❌ Error pruning tweet `#{tweet_id}`: `{e}`"
+
     async def _delete_archived_tweet(self, tweet_id: str, guild_id: int | None, log_miss: bool = False):
         """Deletes a used tweet archive + its media from KV when live embed succeeded in target server."""
         if guild_id != ARCHIVE_PRUNE_GUILD_ID:
