@@ -1,0 +1,184 @@
+import re
+
+import discord
+
+# Set up only the intents this bot actually uses
+intents = discord.Intents(
+    guilds=True,
+    members=True,          # Must be enabled in Dev Portal (Server Members Intent)
+    guild_messages=True,
+    message_content=True,  # Must be enabled in Dev Portal
+)
+
+# ==========================================
+# CONSTANTS & CONFIG (Single Source of Truth)
+# ==========================================
+BLUR_ROLE_ID = 1573815516982935692
+
+# Role ID for Boy Lover ("Yaoi & Boys")
+BOY_LOVER_ROLE_ID = 1575135768316477472
+
+# Emojis that mark a post as Boy Lover
+BOY_EMOJIS = {"♂️"}  # :male_sign:
+
+# Server ID where live-embedded archived tweets are automatically pruned from KV
+ARCHIVE_PRUNE_GUILD_ID = 1518715375141781625
+
+# Format: (Label, Role ID) OR (Label, Role ID, Emoji)
+ROLE_CATEGORIES = {
+    "games": {
+        "title": "🎮 Games",
+        "placeholder": "Choose what games you're interested in...",
+        "roles": [
+            ("Blue Archive", "1572323433960702153"),
+            ("Fate Series", "1557308005735727164"),
+            ("Pokemon", "1558776797141925978"),
+            ("Genshin Impact", "1576805475000000676"),
+            ("Umamusume", "1575135905134682143"),
+            ("Zenless Zone Zero", "1532406509810487439"),
+        ],
+    },
+    "kinks": {
+        "title": "🎀 Kinks",
+        "placeholder": "Choose your interests...",
+        "roles": [
+            ("Armpits", "1576483358278688919", "🕳️"),
+            ("Blowjob", "1576483438100353109", "🌬️"),
+            ("Fat & Chubby", "1576804498687402025", "🐷"),
+            ("Feet & Shoes", "1576446897265188944", "🦶"),
+            ("Furry", "1573814780089733234", "🐾"),
+            ("Futanari", "1566145637270167632", "🍆"),
+            ("Glasses", "1575291858102394950", "👓"),
+            ("Guro & Ryona", "1573815516982935692", "🩸"),
+            ("Handjob", "1576805392477069322", "✊"),
+            ("Lolicon or Shotacon", "1569713677215469662", "🍭"),
+            ("Mature & Old", "1576804735120445560", "🧓"),
+            ("Muscular & Athletic", "1576483708783829023", "💪"),
+            ("Paizuri & Naizuri", "1575368350509305926", "🍒"),
+            ("Shortstacks", "1575369174266548344", "📏"),
+            ("Yaoi & Boys", "1575135768316477472", "♂️"),
+            ("Yuri", "1526456128458985542", "🌸"),
+            ("Zoophilia", "1576805028138717225", "🐴"),
+        ],
+    },
+    "music": {
+        "title": "🎵 Music",
+        "placeholder": "Choose your favorite genres...",
+        "roles": [
+            ("Vocaloid", "1573812371137372170"),
+            ("R&B", "1573812584446955681"),
+            ("Rock", "1573812659319742605"),
+        ],
+    },
+}
+
+
+def _parse_role(entry: tuple) -> tuple[str, str, str | None]:
+    if len(entry) == 3:
+        return entry[0], entry[1], entry[2]
+    return entry[0], entry[1], None
+
+
+# Auto-built from ROLE_CATEGORIES (excludes BOY_LOVER_ROLE_ID since BOY_EMOJIS handles it)
+EMOJI_TRAIT_MAP: dict[str, int] = {
+    emoji: int(rid)
+    for cat in ROLE_CATEGORIES.values()
+    for _, rid, emoji in map(_parse_role, cat["roles"])
+    if emoji and int(rid) != BOY_LOVER_ROLE_ID
+}
+
+# Matches raw social domains AND fixed/alternative embed domains (used for BLUR_ROLE_ID)
+SOCIAL_LINK_RE = re.compile(
+    r'https?://(?:'
+    r'(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)|'
+    r'(?:[a-z0-9-]+\.)?(?:tiktok\.com|tnktok\.com|kktiktok\.com|vxtiktok\.com|fxtiktok\.com)|'
+    r'(?:[a-z0-9-]+\.)?(?:instagram\.com|toinstagram\.com|ddinstagram\.com|kkinstagram\.com|eeinstagram\.com|vxinstagram\.com)|'
+    r'(?:[a-z0-9-]+\.)?(?:reddit\.com|vxreddit\.com|rxddit\.com|ddreddit\.com)'
+    r')',
+    re.IGNORECASE,
+)
+
+# Matches Twitter/X & Twitter-fixer status URLs
+TWEET_URL_RE = re.compile(
+    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|]*',
+    re.IGNORECASE,
+)
+
+TWEET_FIXER_URL_RE = re.compile(
+    r'https?://(?:[a-z0-9-]+\.)?(?:fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|]*',
+    re.IGNORECASE,
+)
+
+# Matches tnktok URLs for 18+ fallback detection
+TNKTOK_URL_RE = re.compile(r'https?://(?:[a-z0-9-]+\.)?tnktok\.com[^\s<>|]*', re.IGNORECASE)
+
+DISCORDBOT_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+DEAD_TWEET_KEYWORDS = (
+    "failed to scan your link",
+    "private/suspended account",
+    "deleted tweet",
+    "tweet not found",
+    "post not found",
+    "could not find",
+    "post is unavailable",
+    "this post is unavailable",
+    "account suspended",
+    "has been suspended",
+    "unable to fetch",
+)
+
+# Phrases that indicate tnktok failed / blocked a video due to 18+ or age restrictions
+TIKTOK_STRICT_BLOCK_KEYWORDS = (
+    "age-restricted",
+    "age restricted",
+    "age restriction",
+    "age gate",
+    "sign in to confirm",
+    "log in to view",
+    "login required",
+    "content isn't available",
+    "content is unavailable",
+    "video is unavailable",
+    "blocked",
+)
+
+TIKTOK_NO_MEDIA_BLOCK_KEYWORDS = TIKTOK_STRICT_BLOCK_KEYWORDS + (
+    "18+",
+    "mature",
+    "adult",
+    "nsfw",
+    "sensitive",
+    "inappropriate",
+    "restricted",
+    "unavailable",
+    "could not",
+    "unable to",
+    "failed",
+    "error",
+)
+
+# Matches nickname blacklists like "Maria [-🦶🩸]"
+BLACKLIST_RE = re.compile(r'\[-(.*?)\]')
+
+MIME_MAP = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "mp4": "video/mp4",
+    "webm": "video/webm",
+}
+
+EMBEDDABLE_MEDIA_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "mp4", "webm", "mov"}
+
+GELBOORU_CACHE_TTL = 60 * 60 * 24 * 7  # 7 days
+GELBOORU_CACHE_MAX = 500
+
+SUPPRESS_MAX_ATTEMPTS = 10
+SUPPRESS_CHECK_INTERVALS = (1.0, 1.5, 2.5, 5.0)  # Checks at t=1.0s, 2.5s, 5.0s, 10.0s
