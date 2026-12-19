@@ -53,6 +53,7 @@ class MyClient(
         self._keto_claimed_originals: set[int] = set()
         self._gelbooru_cache: dict[str, tuple[str, float]] = {}
         self._tweet_cache: dict[str, tuple[TweetData, float]] = {}
+        self._translation_cache: dict[str, tuple[dict[str, str], float]] = {}
         self._suppression_tokens: dict[int, SuppressionToken] = {}
 
         self.tree = app_commands.CommandTree(self)
@@ -134,6 +135,8 @@ class MyClient(
             custom_id = (interaction.data or {}).get("custom_id", "")
             if custom_id.startswith("twpg:"):
                 await self.handle_twitter_page_interaction(interaction)
+            elif custom_id.startswith("twtr:"):
+                await self.handle_twitter_translate_interaction(interaction)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
         """
@@ -664,4 +667,10 @@ class MyClient(
                     is_test=is_test,
                 )
             elif not has_unhide_cmd and TWEET_URL_RE.search(links[0]):
-                self._
+                self._schedule_unhandled_tweet_watch(message, is_test=is_test)
+
+        # ==========================================
+        # 7. STANDALONE !t EMOJI TAGS (0 or 1 link)
+        # ==========================================
+        async with self.action_lock:
+            await handle_emoji_tags(message, is_test=is_test)
