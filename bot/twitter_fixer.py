@@ -966,8 +966,9 @@ class TwitterFixerMixin:
             spoiler=spoiler,
         )
 
+        clean_author = tweet.author_name.replace("\n", " ").replace("\r", " ").strip()
         header_txt = _take(
-            f"**[{tweet.author_name}]({tweet.url})** • [@{tweet.author_handle}](https://x.com/{tweet.author_handle})",
+            f"**{clean_author}** • [@{tweet.author_handle}](https://x.com/{tweet.author_handle})",
             300,
         )
         header_displays: list[discord.ui.TextDisplay] = [discord.ui.TextDisplay(header_txt)]
@@ -1061,8 +1062,9 @@ class TwitterFixerMixin:
             outer_container.add_item(
                 discord.ui.Separator(spacing=discord.SeparatorSpacing.small, visible=True)
             )
+            clean_qt_author = quote.author_name.replace("\n", " ").replace("\r", " ").strip()
             qt_header = _take(
-                f"-# Quoting **[{quote.author_name}]({quote.url})** (@{quote.author_handle})",
+                f"-# Quoting **{clean_qt_author}** ([@{quote.author_handle}]({quote.url}))",
                 260,
             )
             outer_container.add_item(discord.ui.TextDisplay(qt_header))
@@ -1132,8 +1134,9 @@ class TwitterFixerMixin:
                 accent_colour=discord.Colour(TWITTER_QUOTE_ACCENT_COLOR),
                 spoiler=spoiler,
             )
+            clean_qt_author = quote.author_name.replace("\n", " ").replace("\r", " ").strip()
             qt_header = _take(
-                f"-# Quoting **[{quote.author_name}]({quote.url})** (@{quote.author_handle})",
+                f"-# Quoting **{clean_qt_author}** ([@{quote.author_handle}]({quote.url}))",
                 260,
             )
             qt_container.add_item(discord.ui.TextDisplay(qt_header))
