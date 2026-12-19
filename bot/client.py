@@ -54,6 +54,7 @@ class MyClient(
         self._gelbooru_cache: dict[str, tuple[str, float]] = {}
         self._tweet_cache: dict[str, tuple[TweetData, float]] = {}
         self._translation_cache: dict[str, tuple[dict[str, str], float]] = {}
+        self._pending_translation_msg_ids: set[int] = set()
         self._suppression_tokens: dict[int, SuppressionToken] = {}
 
         self.tree = app_commands.CommandTree(self)

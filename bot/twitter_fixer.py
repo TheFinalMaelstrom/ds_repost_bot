@@ -293,7 +293,6 @@ def _stitch_images_sync(
             im = Image.open(io.BytesIO(raw))
             im = ImageOps.exif_transpose(im)
 
-            # Flatten transparency onto white; normalize other modes (CMYK/P/L) to RGB
             if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
                 rgba = im.convert("RGBA")
                 bg = Image.new("RGB", rgba.size, (255, 255, 255))
@@ -306,7 +305,6 @@ def _stitch_images_sync(
                 im.close()
                 im = converted
 
-            # Cap oversized source images immediately to keep RAM bounded
             if im.height > max_height:
                 new_w = max(1, round(im.width * max_height / im.height))
                 resized = im.resize((new_w, max_height), Image.Resampling.LANCZOS)
@@ -322,7 +320,6 @@ def _stitch_images_sync(
         widths = [max(1, round(im.width * target_h / im.height)) for im in opened]
         total_w = sum(widths)
 
-        # Keep total panorama width within a sane viewing/rendering cap
         if total_w > max_total_width:
             scale = max_total_width / total_w
             target_h = max(1, int(target_h * scale))
@@ -340,7 +337,6 @@ def _stitch_images_sync(
                 canvas.paste(im, (x, 0))
             x += w
 
-        # Encode as JPEG, stepping down quality (and size if needed) to fit max_bytes
         for scale_step in (1.0, 0.75, 0.56, 0.42):
             if scale_step == 1.0:
                 work = canvas
@@ -385,6 +381,42 @@ def _extract_existing_mention_line(message: discord.Message | None) -> str | Non
             if txt.startswith("-# ||") and "<@" in txt:
                 last_match = txt
     return last_match
+
+
+def _extract_current_page(message: discord.Message | None) -> int:
+    """Reads the active page index from a twpginfo button label like '2/3'."""
+    if message is None or not message.components:
+        return 0
+
+    def _walk(items):
+        for comp in items:
+            if isinstance(comp, discord.Button):
+                cid = comp.custom_id or ""
+                if cid.startswith("twpginfo:") and comp.label and "/" in comp.label:
+                    try:
+                        return max(0, int(comp.label.split("/", 1)[0]) - 1)
+                    except ValueError:
+                        return 0
+            children = getattr(comp, "children", None)
+            if children:
+                found = _walk(children)
+                if found is not None:
+                    return found
+        return None
+
+    res = _walk(message.components)
+    return res if res is not None else 0
+
+
+def _build_reuse_attachment_map(message: discord.Message | None) -> dict[str, str]:
+    """Maps base filename (without SPOILER_ prefix) -> actual Discord attachment filename."""
+    if message is None or not message.attachments:
+        return {}
+    mapping: dict[str, str] = {}
+    for att in message.attachments:
+        base = att.filename.removeprefix("SPOILER_")
+        mapping[base] = att.filename
+    return mapping
 
 
 def _has_translatable_text(tweet: TweetData) -> bool:
@@ -445,10 +477,10 @@ class TwitterFixerMixin:
         Translates tweet.text (and tweet.quote.text if present) to natural English.
         Tries GEMINI_MODEL (default gemini-helium) first, then falls back to
         GEMINI_FALLBACK_MODELS (gemini-3.5-flash-lite) on 404/429/503 or timeout.
-        Returns {"main": str, "quote": str, "model": str} or None on failure.
+        Returns {"main": str, "quote": str, "source_lang": str, "model": str} or None on failure.
         """
         if not _has_translatable_text(tweet):
-            return {"main": "", "quote": "", "model": ""}
+            return {"main": "", "quote": "", "source_lang": "", "model": ""}
 
         cached = self._get_cached_translation(tweet.tweet_id)
         if cached is not None:
@@ -471,8 +503,12 @@ class TwitterFixerMixin:
             "Translate the provided social media post fields ('main' and 'quote') into natural English. "
             "Preserve tone, slang, emojis, line breaks, @mentions, hashtags, and URLs. "
             "If a field is already in English or empty, return it as-is. "
+            "Also include 'source_lang' with the primary non-English language name in English "
+            "(e.g. 'Japanese', 'Vietnamese', 'Chinese', 'Korean', 'Spanish'). "
+            "If all text is already in English, set 'source_lang' to 'English'. "
+            "If unknown (e.g. only emojis/symbols), set 'source_lang' to ''. "
             "Do not add explanations or commentary. "
-            "Respond strictly with a JSON object having keys 'main' and 'quote'."
+            "Respond strictly with a JSON object having keys 'main', 'quote', and 'source_lang'."
         )
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -534,6 +570,7 @@ class TwitterFixerMixin:
                         if parsed.get("quote") is not None
                         else (tweet.quote.text if tweet.quote else "")
                     ),
+                    "source_lang": str(parsed.get("source_lang") or "").strip(),
                     "model": model,
                 }
             except Exception as e:
@@ -648,13 +685,11 @@ class TwitterFixerMixin:
             with open(in_path, "wb") as f:
                 f.write(mp4_bytes)
 
-            # Pass 1: crisp 480px @ 15fps
             ok = await _run_ffmpeg_gif(in_path, out_path, fps=15, max_width=480, max_colors=256)
             if ok and os.path.getsize(out_path) <= max_bytes:
                 with open(out_path, "rb") as f:
                     return discord.File(io.BytesIO(f.read()), filename=filename, spoiler=spoiler)
 
-            # Pass 2: smaller 320px @ 12fps if Pass 1 exceeded upload limit
             ok = await _run_ffmpeg_gif(in_path, out_path, fps=12, max_width=320, max_colors=128)
             if ok and os.path.getsize(out_path) <= max_bytes:
                 with open(out_path, "rb") as f:
@@ -728,16 +763,29 @@ class TwitterFixerMixin:
         max_total_bytes: int,
         spoiler: bool,
         prefix: str = "tw",
+        reuse_attachments: dict[str, str] | None = None,
     ) -> tuple[list[discord.MediaGalleryItem], list[discord.File]]:
         """
         Resolves a list of TweetMedia into MediaGalleryItems + optional uploaded GIF Files.
-        GIFs are converted concurrently; any failure/oversize cleanly falls back to the raw MP4 URL.
+        If reuse_attachments is supplied (when editing an existing message), already-uploaded
+        GIFs are reused by filename without re-downloading or re-running ffmpeg.
         """
         gif_indices = [i for i, m in enumerate(media_slice) if m.kind == "gif"]
-        per_gif_budget = max_total_bytes // max(len(gif_indices), 1)
+        reused_gifs: dict[int, str] = {}
+        indices_to_convert: list[int] = []
 
+        for i in gif_indices:
+            key = f"{prefix}_{i}.gif"
+            if reuse_attachments and key in reuse_attachments:
+                reused_gifs[i] = reuse_attachments[key]
+            else:
+                indices_to_convert.append(i)
+
+        per_gif_budget = max_total_bytes // max(len(indices_to_convert), 1)
         gif_results: dict[int, discord.File] = {}
-        if gif_indices:
+
+        # Skip converting GIFs if we're only editing text on an existing message
+        if reuse_attachments is None and indices_to_convert:
             tasks = [
                 self._convert_mp4_to_gif_file(
                     media_slice[i].url,
@@ -745,10 +793,10 @@ class TwitterFixerMixin:
                     filename=f"{prefix}_{i}.gif",
                     spoiler=spoiler,
                 )
-                for i in gif_indices
+                for i in indices_to_convert
             ]
             results = await asyncio.gather(*tasks, return_exceptions=True)
-            for idx, res in zip(gif_indices, results):
+            for idx, res in zip(indices_to_convert, results):
                 if isinstance(res, discord.File):
                     gif_results[idx] = res
 
@@ -757,7 +805,15 @@ class TwitterFixerMixin:
 
         for i, m in enumerate(media_slice):
             desc = _truncate(m.alt_text, 1024) if m.alt_text else None
-            if i in gif_results:
+            if i in reused_gifs:
+                gallery_items.append(
+                    discord.MediaGalleryItem(
+                        media=f"attachment://{reused_gifs[i]}",
+                        description=desc,
+                        spoiler=spoiler,
+                    )
+                )
+            elif i in gif_results:
                 gif_file = gif_results[i]
                 files.append(gif_file)
                 gallery_items.append(
@@ -789,11 +845,13 @@ class TwitterFixerMixin:
         merge_images: bool = False,
         pre_translated: bool = False,
         translation: dict[str, str] | None = None,
+        translating_pending: bool = False,
+        reuse_attachments: dict[str, str] | None = None,
     ) -> tuple[discord.ui.LayoutView, list[discord.File], list[str]]:
         """
         Builds a Components V2 LayoutView using the Hybrid Quote Tweet layout,
         stateless pagination (>9 media), MP4->GIF conversion, optional !m horizontal stitching,
-        and optional !en pre-translation with Translate / Original button.
+        and optional !en pre-translation (supports instant 'Translating...' pending state).
         Returns (view, files, overflow_mentions).
         """
         max_total_bytes = max(guild_filesize_limit - 256 * 1024, 1024 * 1024)
@@ -801,14 +859,13 @@ class TwitterFixerMixin:
         separate_qt = quote is not None and _qt_needs_separate_container(quote)
         qt_media_slice = quote.media[:TWITTER_MEDIA_PER_PAGE] if (separate_qt and quote) else []
 
-        # Pick displayed text (translated for !en, original otherwise)
-        show_translated = pre_translated and translation is not None
+        show_translated = pre_translated and translation is not None and not translating_pending
         display_main_text = (translation.get("main") if show_translated else tweet.text) or ""
         display_quote_text = (
             (translation.get("quote") if show_translated else quote.text) if quote is not None else ""
         ) or ""
 
-        # !m horizontal image merge (stitches ALL images left -> right; keeps videos/GIFs after)
+        # !m horizontal image merge (reuses existing merged.jpg if editing in place)
         merged_item: discord.MediaGalleryItem | None = None
         merged_files: list[discord.File] = []
         merged_count = 0
@@ -818,23 +875,31 @@ class TwitterFixerMixin:
         non_image_media = [m for m in tweet.media if m.kind != "image"]
 
         if merge_images and len(image_media) >= 2:
-            has_any_gif = any(m.kind == "gif" for m in non_image_media) or any(
-                m.kind == "gif" for m in qt_media_slice
-            )
-            stitch_budget = int(max_total_bytes * 0.7) if has_any_gif else max_total_bytes
-            stitch_result = await self._stitch_tweet_images(
-                image_media, max_bytes=max(stitch_budget, 256 * 1024), spoiler=spoiler
-            )
-            if stitch_result is not None:
-                merged_file, merged_size = stitch_result
-                merged_files.append(merged_file)
+            if reuse_attachments is not None and "merged.jpg" in reuse_attachments:
                 merged_count = len(image_media)
-                remaining_bytes = max(max_total_bytes - merged_size, 256 * 1024)
                 merged_item = discord.MediaGalleryItem(
-                    media=f"attachment://{merged_file.filename}",
+                    media=f"attachment://{reuse_attachments['merged.jpg']}",
                     description=f"Merged {merged_count} images",
                     spoiler=spoiler,
                 )
+            elif reuse_attachments is None:
+                has_any_gif = any(m.kind == "gif" for m in non_image_media) or any(
+                    m.kind == "gif" for m in qt_media_slice
+                )
+                stitch_budget = int(max_total_bytes * 0.7) if has_any_gif else max_total_bytes
+                stitch_result = await self._stitch_tweet_images(
+                    image_media, max_bytes=max(stitch_budget, 256 * 1024), spoiler=spoiler
+                )
+                if stitch_result is not None:
+                    merged_file, merged_size = stitch_result
+                    merged_files.append(merged_file)
+                    merged_count = len(image_media)
+                    remaining_bytes = max(max_total_bytes - merged_size, 256 * 1024)
+                    merged_item = discord.MediaGalleryItem(
+                        media=f"attachment://{merged_file.filename}",
+                        description=f"Merged {merged_count} images",
+                        spoiler=spoiler,
+                    )
 
         # Build paginated list
         if merged_item is not None:
@@ -853,7 +918,6 @@ class TwitterFixerMixin:
             include_merged_on_page = False
             page_media = tweet.media[start : start + TWITTER_MEDIA_PER_PAGE]
 
-        # Reserve remaining upload budget across outer + QT GIF conversions
         outer_gif_count = sum(1 for m in page_media if m.kind == "gif")
         qt_gif_count = sum(1 for m in qt_media_slice if m.kind == "gif")
         total_gif_slots = outer_gif_count + qt_gif_count
@@ -870,6 +934,7 @@ class TwitterFixerMixin:
             max_total_bytes=max(outer_bytes, 256 * 1024),
             spoiler=spoiler,
             prefix=f"tw{page}",
+            reuse_attachments=reuse_attachments,
         )
         if include_merged_on_page and merged_item is not None:
             outer_items = [merged_item, *outer_items]
@@ -883,6 +948,7 @@ class TwitterFixerMixin:
                 max_total_bytes=max(qt_bytes, 256 * 1024),
                 spoiler=spoiler,
                 prefix="qt",
+                reuse_attachments=reuse_attachments,
             )
 
         all_files = outer_files + qt_files
@@ -900,7 +966,6 @@ class TwitterFixerMixin:
             spoiler=spoiler,
         )
 
-        # Header + body section with author PFP thumbnail
         header_txt = _take(
             f"**[{tweet.author_name}]({tweet.url})** • [@{tweet.author_handle}](https://x.com/{tweet.author_handle})",
             300,
@@ -926,16 +991,15 @@ class TwitterFixerMixin:
             for d in header_displays:
                 outer_container.add_item(d)
 
-        # Outer MediaGallery
         if outer_items:
             outer_container.add_item(discord.ui.MediaGallery(*outer_items))
 
-        # ActionRow: Pagination (if >1 page) + Translate/Original button (if tweet/quote has text)
+        # ActionRow: Pagination (if >1 page) + Translating.../Original/Translate button
         action_buttons: list[discord.ui.Button] = []
         if total_pages > 1:
             spoiler_flag = "1" if spoiler else "0"
             merge_flag = "1" if merged_count > 0 else "0"
-            en_flag = "1" if show_translated else "0"
+            en_flag = "1" if (show_translated or translating_pending) else "0"
             action_buttons.extend(
                 [
                     discord.ui.Button(
@@ -960,7 +1024,17 @@ class TwitterFixerMixin:
             )
 
         if _has_translatable_text(tweet):
-            if show_translated:
+            if translating_pending:
+                action_buttons.append(
+                    discord.ui.Button(
+                        label="Translating...",
+                        emoji="⏳",
+                        style=discord.ButtonStyle.secondary,
+                        custom_id=f"twtrpending:{tweet.tweet_id}",
+                        disabled=True,
+                    )
+                )
+            elif show_translated:
                 action_buttons.append(
                     discord.ui.Button(
                         label="Original",
@@ -1034,7 +1108,11 @@ class TwitterFixerMixin:
         # Compact footer line
         footer_parts: list[str] = [f"[X](<{tweet.url}>)"]
         if show_translated:
-            footer_parts.append("Translated")
+            source_lang = (translation.get("source_lang") or "").strip() if translation else ""
+            if source_lang and source_lang.lower() != "english":
+                footer_parts.append(f"Translated from {source_lang}")
+            else:
+                footer_parts.append("Translated")
         if merged_count > 0:
             footer_parts.append(f"Merged {merged_count} images")
         if total_pages > 1:
@@ -1092,7 +1170,7 @@ class TwitterFixerMixin:
 
             view.add_item(qt_container)
 
-        # Fused !t mention line (outside container)
+        # Fused !t mention line (outside container, same single message)
         overflow_mentions: list[str] = []
         if existing_mention_line:
             kept = _truncate(existing_mention_line, budget)
@@ -1116,12 +1194,55 @@ class TwitterFixerMixin:
 
         return view, all_files, overflow_mentions
 
+    async def _finish_pre_translation(
+        self,
+        sent_msg: Message,
+        tweet_data: TweetData,
+        spoiler: bool,
+        guild_limit: int,
+        merge_mode: bool,
+    ):
+        """Translates in the background and edits the already-sent !en message in place."""
+        self._pending_translation_msg_ids.add(sent_msg.id)
+        try:
+            translation = await self.translate_tweet(tweet_data)
+            try:
+                fresh_msg = await sent_msg.channel.fetch_message(sent_msg.id)
+            except (discord.NotFound, discord.HTTPException):
+                return
+
+            current_page = _extract_current_page(fresh_msg)
+            existing_mention_line = _extract_existing_mention_line(fresh_msg)
+            reuse_attachments = _build_reuse_attachment_map(fresh_msg)
+
+            new_view, _, _ = await self.build_tweet_layout_view(
+                tweet=tweet_data,
+                page=current_page,
+                spoiler=spoiler,
+                guild_filesize_limit=guild_limit,
+                existing_mention_line=existing_mention_line,
+                merge_images=merge_mode,
+                pre_translated=(translation is not None),
+                translation=translation,
+                translating_pending=False,
+                reuse_attachments=reuse_attachments,
+            )
+            await fresh_msg.edit(
+                view=new_view,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException as e:
+            print(f"[twitter translate] Failed to edit !en message {sent_msg.id}: HTTP {e.status}: {e}")
+        except Exception as e:
+            print(f"[twitter translate] Unexpected !en edit error for {sent_msg.id}: {type(e).__name__}: {e}")
+        finally:
+            self._pending_translation_msg_ids.discard(sent_msg.id)
+
     async def handle_single_twitter_message(self, message: Message, is_test: bool = False):
         """
         Replaces Keto for single raw twitter.com / x.com / cunnyx.com status links:
         - Fetches JSON via vxtwitter -> fxtwitter fallback
-        - Supports !m (horizontal stitch) and !en (pre-translated to English via Gemini Helium)
-        - Renders Components V2 card (Hybrid QT + pagination + MP4->GIF + Translate/Original button)
+        - Supports !m (horizontal stitch) and !en (posts immediately with 'Translating...', then edits)
         - Falls back to KV archive if deleted/unavailable, or fixvx.com on HTTP send error
         """
         link_matches = extract_link_matches(message.content)
@@ -1159,9 +1280,9 @@ class TwitterFixerMixin:
             mentions = [mem.mention for mem in members_to_ping]
 
             if tweet_data is not None:
-                translation: dict[str, str] | None = None
-                if pre_translate and _has_translatable_text(tweet_data):
-                    translation = await self.translate_tweet(tweet_data)
+                needs_translation = pre_translate and _has_translatable_text(tweet_data)
+                cached_translation = self._get_cached_translation(tweet_id) if needs_translation else None
+                pending_now = needs_translation and cached_translation is None
 
                 view, files, overflow_mentions = await self.build_tweet_layout_view(
                     tweet=tweet_data,
@@ -1170,8 +1291,9 @@ class TwitterFixerMixin:
                     guild_filesize_limit=guild_limit,
                     mentions=mentions,
                     merge_images=merge_mode,
-                    pre_translated=(pre_translate and translation is not None),
-                    translation=translation,
+                    pre_translated=(cached_translation is not None),
+                    translation=cached_translation,
+                    translating_pending=pending_now,
                 )
 
                 try:
@@ -1193,6 +1315,16 @@ class TwitterFixerMixin:
                     self._issue_suppression_token(message, source="relay", reply_id=sent_msg.id)
                     if not is_test and message.guild and message.guild.id == ARCHIVE_PRUNE_GUILD_ID:
                         asyncio.create_task(self._delete_archived_tweet(tweet_id, message.guild.id))
+                    if pending_now:
+                        asyncio.create_task(
+                            self._finish_pre_translation(
+                                sent_msg=sent_msg,
+                                tweet_data=tweet_data,
+                                spoiler=spoiler,
+                                guild_limit=guild_limit,
+                                merge_mode=merge_mode,
+                            )
+                        )
                     return
                 except discord.HTTPException as e:
                     print(f"[twitter] Components V2 send failed for #{tweet_id}: HTTP {e.status}: {e}")
@@ -1262,9 +1394,11 @@ class TwitterFixerMixin:
             )
             return
 
+        msg_id = interaction.message.id if interaction.message else 0
+        is_pending = msg_id in self._pending_translation_msg_ids
         translation: dict[str, str] | None = None
-        if pre_translated and _has_translatable_text(tweet_data):
-            translation = await self.translate_tweet(tweet_data)
+        if pre_translated and not is_pending and _has_translatable_text(tweet_data):
+            translation = self._get_cached_translation(tweet_id) or await self.translate_tweet(tweet_data)
 
         guild_limit = getattr(interaction.guild, "filesize_limit", 10 * 1024 * 1024)
         existing_mention_line = _extract_existing_mention_line(interaction.message)
@@ -1278,6 +1412,7 @@ class TwitterFixerMixin:
             merge_images=merge_images,
             pre_translated=(pre_translated and translation is not None),
             translation=translation,
+            translating_pending=is_pending,
         )
 
         try:
@@ -1333,8 +1468,12 @@ class TwitterFixerMixin:
             quote_text = translation.get("quote") or ""
             embed_title = "🌐 English Translation"
             embed_color = discord.Colour(TWITTER_ACCENT_COLOR)
+            source_lang = (translation.get("source_lang") or "").strip()
             used_model = translation.get("model") or os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
-            footer_text = f"Translated with {used_model}"
+            if source_lang and source_lang.lower() != "english":
+                footer_text = f"Translated from {source_lang} with {used_model}"
+            else:
+                footer_text = f"Translated with {used_model}"
         else:
             main_text = tweet_data.text or ""
             quote_text = tweet_data.quote.text if tweet_data.quote else ""
