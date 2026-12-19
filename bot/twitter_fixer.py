@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import time
+import unicodedata
 
 import aiohttp
 import discord
@@ -67,6 +68,7 @@ class TweetData:
     nested_quote_url: str | None = None
     possibly_sensitive: bool = False
     date_epoch: int | None = None
+    lang: str = ""
     source: str = ""
 
 
@@ -178,6 +180,7 @@ def _parse_vxtwitter(data: dict, fallback_id: str) -> TweetData | None:
         nested_quote_url=nested_quote_url,
         possibly_sensitive=bool(data.get("possibly_sensitive")),
         date_epoch=int(date_epoch) if isinstance(date_epoch, (int, float)) else None,
+        lang=str(data.get("lang") or "").lower().strip(),
         source="vxtwitter",
     )
 
@@ -241,6 +244,7 @@ def _parse_fxtwitter_v2(data: dict, fallback_id: str) -> TweetData | None:
         quote=quote,
         possibly_sensitive=bool(status.get("possibly_sensitive")),
         date_epoch=int(created_ts) if isinstance(created_ts, (int, float)) else None,
+        lang=str(status.get("lang") or "").lower().strip(),
         source="fxtwitter",
     )
 
@@ -438,6 +442,31 @@ def _has_translatable_text(tweet: TweetData) -> bool:
     if tweet.quote and tweet.quote.text.strip():
         return True
     return False
+
+
+_STRIP_URL_MENTION_RE = re.compile(r'https?://\S+|@[A-Za-z0-9_]+')
+
+
+def _is_part_english_or_empty(text: str, lang: str) -> bool:
+    """True if this text has no translatable words OR is confidently English."""
+    stripped = _STRIP_URL_MENTION_RE.sub("", text or "").strip()
+    letters = [ch for ch in stripped if unicodedata.category(ch).startswith("L")]
+    if not letters:
+        return True
+    # Any non-ASCII letter (CJK, Hangul, Cyrillic, Vietnamese/European accents, etc.) -> send to Gemini
+    if any(ord(ch) > 127 for ch in letters):
+        return False
+    # Trust X's language tag so pure-ASCII non-English (Spanish/French/Indonesian/etc.) still translates
+    return (lang or "").lower().strip() == "en"
+
+
+def _is_tweet_fully_english(tweet: TweetData) -> bool:
+    """True only if both the main tweet and its quote tweet (if any) are English or wordless."""
+    if not _is_part_english_or_empty(tweet.text, tweet.lang):
+        return False
+    if tweet.quote and not _is_part_english_or_empty(tweet.quote.text, tweet.quote.lang):
+        return False
+    return True
 
 
 def _qt_needs_separate_container(quote: TweetData) -> bool:
@@ -860,6 +889,7 @@ class TwitterFixerMixin:
         translation: dict[str, str] | None = None,
         translating_pending: bool = False,
         reuse_attachments: dict[str, str] | None = None,
+        already_english: bool = False,
     ) -> tuple[discord.ui.LayoutView, list[discord.File], list[str]]:
         """
         Builds a Components V2 LayoutView using the Hybrid Quote Tweet layout,
@@ -1037,7 +1067,7 @@ class TwitterFixerMixin:
                 ]
             )
 
-        if _has_translatable_text(tweet):
+        if _has_translatable_text(tweet) and not already_english:
             if translating_pending:
                 action_buttons.append(
                     discord.ui.Button(
@@ -1122,7 +1152,9 @@ class TwitterFixerMixin:
 
         # Compact footer line
         footer_parts: list[str] = [f"[X](<{tweet.url}>)"]
-        if show_translated:
+        if already_english:
+            footer_parts.append("Already in English")
+        elif show_translated:
             source_lang = (translation.get("source_lang") or "").strip() if translation else ""
             if source_lang and source_lang.lower() != "english":
                 footer_parts.append(f"Translated from {source_lang}")
@@ -1297,8 +1329,10 @@ class TwitterFixerMixin:
 
             if tweet_data is not None:
                 needs_translation = pre_translate and _has_translatable_text(tweet_data)
-                cached_translation = self._get_cached_translation(tweet_id) if needs_translation else None
-                pending_now = needs_translation and cached_translation is None
+                already_english = needs_translation and _is_tweet_fully_english(tweet_data)
+                needs_gemini = needs_translation and not already_english
+                cached_translation = self._get_cached_translation(tweet_id) if needs_gemini else None
+                pending_now = needs_gemini and cached_translation is None
 
                 view, files, overflow_mentions = await self.build_tweet_layout_view(
                     tweet=tweet_data,
@@ -1310,6 +1344,7 @@ class TwitterFixerMixin:
                     pre_translated=(cached_translation is not None),
                     translation=cached_translation,
                     translating_pending=pending_now,
+                    already_english=already_english,
                 )
 
                 try:
@@ -1412,8 +1447,9 @@ class TwitterFixerMixin:
 
         msg_id = interaction.message.id if interaction.message else 0
         is_pending = msg_id in self._pending_translation_msg_ids
+        already_english = pre_translated and _has_translatable_text(tweet_data) and _is_tweet_fully_english(tweet_data)
         translation: dict[str, str] | None = None
-        if pre_translated and not is_pending and _has_translatable_text(tweet_data):
+        if pre_translated and not is_pending and not already_english and _has_translatable_text(tweet_data):
             translation = self._get_cached_translation(tweet_id) or await self.translate_tweet(tweet_data)
 
         guild_limit = getattr(interaction.guild, "filesize_limit", 10 * 1024 * 1024)
@@ -1429,6 +1465,7 @@ class TwitterFixerMixin:
             pre_translated=(pre_translated and translation is not None),
             translation=translation,
             translating_pending=is_pending,
+            already_english=already_english,
         )
 
         try:
@@ -1472,6 +1509,13 @@ class TwitterFixerMixin:
             return
 
         if mode == "en":
+            if _is_tweet_fully_english(tweet_data):
+                await interaction.followup.send(
+                    "ℹ️ This tweet is already in English.",
+                    ephemeral=True,
+                )
+                return
+
             translation = await self.translate_tweet(tweet_data)
             if translation is None:
                 await interaction.followup.send(

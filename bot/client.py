@@ -20,7 +20,12 @@ from .media_services import MediaServicesMixin
 from .roles_ui import CommandsMenuView, MainRoleMenuView
 from .suppression import SuppressionMixin, SuppressionToken
 from .tweet_archive import TweetArchiveMixin
-from .twitter_fixer import TweetData, TwitterFixerMixin, _has_translatable_text
+from .twitter_fixer import (
+    TweetData,
+    TwitterFixerMixin,
+    _has_translatable_text,
+    _is_tweet_fully_english,
+)
 from .utils import (
     _is_link_spoilered,
     all_social_links_spoilered,
@@ -503,8 +508,10 @@ class MyClient(
                     tweet_data = await self.fetch_tweet(tweet_id)
                     if tweet_data is not None and tweet_data.media:
                         needs_translation = pre_translate and _has_translatable_text(tweet_data)
-                        cached_tr = self._get_cached_translation(tweet_id) if needs_translation else None
-                        pending_now = needs_translation and cached_tr is None
+                        already_english = needs_translation and _is_tweet_fully_english(tweet_data)
+                        needs_gemini = needs_translation and not already_english
+                        cached_tr = self._get_cached_translation(tweet_id) if needs_gemini else None
+                        pending_now = needs_gemini and cached_tr is None
 
                         view, files, overflow_mentions = await self.build_tweet_layout_view(
                             tweet=tweet_data,
@@ -516,6 +523,7 @@ class MyClient(
                             pre_translated=(cached_tr is not None),
                             translation=cached_tr,
                             translating_pending=pending_now,
+                            already_english=already_english,
                         )
                         try:
                             sent_msg = await message.reply(
