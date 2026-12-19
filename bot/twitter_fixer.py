@@ -1756,7 +1756,7 @@ class TwitterFixerMixin:
         if tweet_data.quote and quote_text:
             clean_qt_author = tweet_data.quote.author_name.replace("\n", " ").replace("\r", " ").strip()
             quoted_lines = "\n".join(
-                f"> {line}" if line else ">" for line in _truncate(quote_text, 1200).splitlines()
+                f"> {line}" if line.strip() else "> \u200b" for line in _truncate(quote_text, 1200).splitlines()
             )
             desc_parts.append(
                 f"-# Quoting **{clean_qt_author}** ([@{tweet_data.quote.author_handle}]({tweet_data.quote.url}))\n{quoted_lines}"
