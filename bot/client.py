@@ -9,6 +9,7 @@ from discord import Message, app_commands
 from .config import (
     BLUR_ROLE_ID,
     PRUNE_ROLE_ID,
+    RAW_TWEET_URL_RE,
     SOCIAL_LINK_RE,
     TWEET_FIXER_URL_RE,
     TWEET_URL_RE,
@@ -18,6 +19,7 @@ from .media_services import MediaServicesMixin
 from .roles_ui import MainRoleMenuView
 from .suppression import SuppressionMixin, SuppressionToken
 from .tweet_archive import TweetArchiveMixin
+from .twitter_fixer import TweetData, TwitterFixerMixin
 from .utils import (
     _is_link_spoilered,
     all_social_links_spoilered,
@@ -32,7 +34,13 @@ from .utils import (
 )
 
 
-class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.Client):
+class MyClient(
+    SuppressionMixin,
+    TweetArchiveMixin,
+    MediaServicesMixin,
+    TwitterFixerMixin,
+    discord.Client,
+):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.action_lock = asyncio.Lock()
@@ -44,10 +52,16 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
         self._external_dead_tweet_watch: dict[int, dict] = {}
         self._keto_claimed_originals: set[int] = set()
         self._gelbooru_cache: dict[str, tuple[str, float]] = {}
+        self._tweet_cache: dict[str, tuple[TweetData, float]] = {}
         self._suppression_tokens: dict[int, SuppressionToken] = {}
-        
+
         self.tree = app_commands.CommandTree(self)
         self._register_app_commands()
+
+    async def _get_emoji_tag_members_ref(
+        self, message: Message, include_author: bool = False
+    ) -> list[discord.Member]:
+        return await get_emoji_tag_members(message, include_author=include_author)
 
     def _register_app_commands(self):
         @self.tree.command(
@@ -114,6 +128,12 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
     async def on_ready(self):
         print(f'Logged in as {self.user} (ID: {self.user.id})')  # type: ignore
         print('------')
+
+    async def on_interaction(self, interaction: discord.Interaction):
+        if interaction.type == discord.InteractionType.component:
+            custom_id = (interaction.data or {}).get("custom_id", "")
+            if custom_id.startswith("twpg:"):
+                await self.handle_twitter_page_interaction(interaction)
 
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
         """
@@ -512,11 +532,17 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
 
                 has_unhide_cmd = bool(re.search(r'(?:^|\s)!u(?:\s|$)', ref.content, re.IGNORECASE))
                 link_count = len(extract_links(ref.content))
+                is_raw_tweet = bool(RAW_TWEET_URL_RE.search(ref.content))
 
-                if has_unhide_cmd or link_count >= 2:
+                if has_unhide_cmd or link_count >= 2 or is_raw_tweet:
                     try:
                         await message.delete()
-                        reason = "!u" if has_unhide_cmd else f"{link_count} links"
+                        if is_raw_tweet:
+                            reason = "Twitter/X handled natively"
+                        elif has_unhide_cmd:
+                            reason = "!u"
+                        else:
+                            reason = f"{link_count} links"
                         print(f"Deleted Keto's reply due to {reason}.")
                     except discord.Forbidden:
                         print("Missing 'Manage Messages' to delete Keto's reply.")
@@ -592,6 +618,13 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
             return
 
         # ==========================================
+        # 4.5. SINGLE RAW TWITTER / X / CUNNYX LINK (replaces Keto)
+        # ==========================================
+        if len(links) == 1 and not has_unhide_cmd and RAW_TWEET_URL_RE.search(links[0]):
+            await self.handle_single_twitter_message(message, is_test=is_test)
+            return
+
+        # ==========================================
         # 5. SINGLE-LINK BLUR ROLE HANDLING
         # ==========================================
         has_blur_role = any(role.id == BLUR_ROLE_ID for role in message.role_mentions)
@@ -631,10 +664,4 @@ class MyClient(SuppressionMixin, TweetArchiveMixin, MediaServicesMixin, discord.
                     is_test=is_test,
                 )
             elif not has_unhide_cmd and TWEET_URL_RE.search(links[0]):
-                self._schedule_unhandled_tweet_watch(message, is_test=is_test)
-
-        # ==========================================
-        # 7. STANDALONE !t EMOJI TAGS (0 or 1 link)
-        # ==========================================
-        async with self.action_lock:
-            await handle_emoji_tags(message, is_test=is_test)
+                self._

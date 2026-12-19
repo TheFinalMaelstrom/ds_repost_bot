@@ -53,7 +53,7 @@ def extract_gelbooru_post_id(url: str) -> str | None:
 def fix_social_links(text: str) -> str:
     """Finds raw social media links and replaces them with embedding-friendly domains."""
     text = re.sub(
-        r'https?://(?:www\.|mobile\.)?(twitter\.com|x\.com)',
+        r'https?://(?:www\.|mobile\.)?(twitter\.com|x\.com|cunnyx\.com)',
         'https://fixvx.com',
         text,
         flags=re.IGNORECASE,

@@ -1,0 +1,897 @@
+import asyncio
+from dataclasses import dataclass, field
+import html as html_lib
+import io
+import os
+import re
+import shutil
+import tempfile
+import time
+
+import aiohttp
+import discord
+from discord import Message
+
+from .config import (
+    ARCHIVE_PRUNE_GUILD_ID,
+    BLUR_ROLE_ID,
+    TWITTER_ACCENT_COLOR,
+    TWITTER_API_UA,
+    TWITTER_CACHE_MAX,
+    TWITTER_CACHE_TTL,
+    TWITTER_MEDIA_PER_PAGE,
+    TWITTER_QUOTE_ACCENT_COLOR,
+)
+from .utils import (
+    _is_link_spoilered,
+    build_batch_reply_chunks,
+    extract_link_matches,
+    fix_social_links,
+    format_masked_link,
+)
+
+# Max characters allowed across all TextDisplay components in a Components V2 message
+_V2_MAX_TEXT_BUDGET = 3900
+
+
+@dataclass
+class TweetMedia:
+    kind: str  # "image" | "video" | "gif"
+    url: str
+    thumbnail_url: str | None = None
+    alt_text: str | None = None
+    width: int | None = None
+    height: int | None = None
+
+
+@dataclass
+class TweetData:
+    tweet_id: str
+    url: str
+    author_name: str
+    author_handle: str
+    author_avatar: str | None = None
+    text: str = ""
+    media: list[TweetMedia] = field(default_factory=list)
+    quote: "TweetData | None" = None
+    nested_quote_url: str | None = None
+    possibly_sensitive: bool = False
+    date_epoch: int | None = None
+    source: str = ""
+
+
+def _upgrade_avatar_url(url: str | None) -> str | None:
+    if not url or not url.startswith(("http://", "https://")):
+        return None
+    return re.sub(r'_normal(\.(?:jpg|jpeg|png|webp))(?:\?|$)', r'_bigger\1', url)
+
+
+def _clean_text(text: str | None) -> str:
+    if not text:
+        return ""
+    return html_lib.unescape(text).strip()
+
+
+def _truncate(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= 1:
+        return "…"
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _parse_vxtwitter(data: dict, fallback_id: str) -> TweetData | None:
+    if not isinstance(data, dict):
+        return None
+    if not data.get("user_screen_name") and not data.get("tweetID"):
+        return None
+
+    tweet_id = str(data.get("tweetID") or fallback_id)
+    handle = str(data.get("user_screen_name") or "i")
+    name = _clean_text(data.get("user_name")) or handle
+    avatar = _upgrade_avatar_url(data.get("user_profile_image_url"))
+    url = f"https://x.com/{handle}/status/{tweet_id}"
+
+    media_items: list[TweetMedia] = []
+    media_ext = data.get("media_extended") or []
+    if isinstance(media_ext, list) and media_ext:
+        for m in media_ext:
+            if not isinstance(m, dict) or not m.get("url"):
+                continue
+            raw_type = str(m.get("type") or "").lower()
+            if raw_type in ("gif", "animated_gif"):
+                kind = "gif"
+            elif raw_type == "video":
+                kind = "video"
+            else:
+                kind = "image"
+
+            size = m.get("size") or {}
+            media_items.append(
+                TweetMedia(
+                    kind=kind,
+                    url=str(m["url"]),
+                    thumbnail_url=m.get("thumbnail_url"),
+                    alt_text=_clean_text(m.get("altText")) or None,
+                    width=size.get("width"),
+                    height=size.get("height"),
+                )
+            )
+    else:
+        for m_url in data.get("mediaURLs") or []:
+            if not isinstance(m_url, str) or not m_url.startswith("http"):
+                continue
+            if "tweet_video" in m_url:
+                kind = "gif"
+            elif m_url.lower().split("?")[0].endswith(".mp4"):
+                kind = "video"
+            else:
+                kind = "image"
+            media_items.append(TweetMedia(kind=kind, url=m_url))
+
+    quote: TweetData | None = None
+    nested_quote_url: str | None = None
+    raw_qrt = data.get("qrt")
+    if isinstance(raw_qrt, dict):
+        qrt_id = str(raw_qrt.get("tweetID") or "")
+        quote = _parse_vxtwitter(raw_qrt, qrt_id)
+        if quote and raw_qrt.get("qrtURL"):
+            quote.nested_quote_url = str(raw_qrt["qrtURL"])
+    elif data.get("qrtURL"):
+        nested_quote_url = str(data["qrtURL"])
+
+    date_epoch = data.get("date_epoch")
+    return TweetData(
+        tweet_id=tweet_id,
+        url=url,
+        author_name=name,
+        author_handle=handle,
+        author_avatar=avatar,
+        text=_clean_text(data.get("text")),
+        media=media_items,
+        quote=quote,
+        nested_quote_url=nested_quote_url,
+        possibly_sensitive=bool(data.get("possibly_sensitive")),
+        date_epoch=int(date_epoch) if isinstance(date_epoch, (int, float)) else None,
+        source="vxtwitter",
+    )
+
+
+def _parse_fxtwitter_v2(data: dict, fallback_id: str) -> TweetData | None:
+    if not isinstance(data, dict) or data.get("code") != 200:
+        return None
+    status = data.get("status")
+    if not isinstance(status, dict) or status.get("type") == "tombstone":
+        return None
+
+    tweet_id = str(status.get("id") or fallback_id)
+    author = status.get("author") or {}
+    handle = str(author.get("screen_name") or "i")
+    name = _clean_text(author.get("name")) or handle
+    avatar = _upgrade_avatar_url(author.get("avatar_url"))
+    url = str(status.get("url") or f"https://x.com/{handle}/status/{tweet_id}")
+
+    media_items: list[TweetMedia] = []
+    media_obj = status.get("media") or {}
+    raw_all = media_obj.get("all") or []
+    if not raw_all:
+        raw_all = list(media_obj.get("photos") or []) + list(media_obj.get("videos") or [])
+
+    for m in raw_all:
+        if not isinstance(m, dict) or not m.get("url"):
+            continue
+        raw_type = str(m.get("type") or "").lower()
+        if raw_type in ("gif", "animated_gif"):
+            kind = "gif"
+        elif raw_type == "video":
+            kind = "video"
+        else:
+            kind = "image"
+
+        media_items.append(
+            TweetMedia(
+                kind=kind,
+                url=str(m["url"]),
+                thumbnail_url=m.get("thumbnail_url"),
+                alt_text=_clean_text(m.get("altText") or m.get("alt_text")) or None,
+                width=m.get("width"),
+                height=m.get("height"),
+            )
+        )
+
+    quote: TweetData | None = None
+    raw_quote = status.get("quote")
+    if isinstance(raw_quote, dict) and raw_quote.get("type") != "tombstone":
+        quote = _parse_fxtwitter_v2({"code": 200, "status": raw_quote}, str(raw_quote.get("id") or ""))
+
+    created_ts = status.get("created_timestamp")
+    return TweetData(
+        tweet_id=tweet_id,
+        url=url,
+        author_name=name,
+        author_handle=handle,
+        author_avatar=avatar,
+        text=_clean_text(status.get("text")),
+        media=media_items,
+        quote=quote,
+        possibly_sensitive=bool(status.get("possibly_sensitive")),
+        date_epoch=int(created_ts) if isinstance(created_ts, (int, float)) else None,
+        source="fxtwitter",
+    )
+
+
+async def _run_ffmpeg_gif(
+    input_path: str,
+    output_path: str,
+    fps: int,
+    max_width: int,
+    max_colors: int,
+    timeout: float = 20.0,
+) -> bool:
+    vf = (
+        f"fps={fps},scale='min({max_width},iw)':-1:flags=lanczos,"
+        f"split[s0][s1];[s0]palettegen=max_colors={max_colors}:stats_mode=diff[p];"
+        f"[s1][p]paletteuse=dither=bayer:bayer_scale=5"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        input_path,
+        "-vf",
+        vf,
+        "-loop",
+        "0",
+        output_path,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        print("[twitter gif] ffmpeg timed out")
+        return False
+
+    if proc.returncode != 0:
+        err = stderr.decode(errors="ignore").strip()[:200]
+        print(f"[twitter gif] ffmpeg failed ({proc.returncode}): {err}")
+        return False
+    return os.path.exists(output_path) and os.path.getsize(output_path) > 0
+
+
+def _extract_existing_mention_line(message: discord.Message | None) -> str | None:
+    """Extracts the trailing '-# ||<@...||` TextDisplay line from an existing Components V2 message."""
+    if message is None or not message.components:
+        return None
+    last_match: str | None = None
+    for comp in message.components:
+        if isinstance(comp, discord.TextDisplay):
+            txt = comp.content or ""
+            if txt.startswith("-# ||") and "<@" in txt:
+                last_match = txt
+    return last_match
+
+
+def _qt_needs_separate_container(quote: TweetData) -> bool:
+    """
+    Hybrid rule:
+    - 0 media (text-only)        -> inside outer container (PFP thumbnail)
+    - 1 static image             -> inside outer container (QT image side thumbnail)
+    - 2+ media OR any video/gif  -> separate second container (PFP thumbnail + MediaGallery)
+    """
+    if not quote.media:
+        return False
+    if len(quote.media) == 1 and quote.media[0].kind == "image":
+        return False
+    return True
+
+
+class TwitterFixerMixin:
+    def _get_cached_tweet(self, tweet_id: str) -> TweetData | None:
+        entry = self._tweet_cache.get(tweet_id)
+        if not entry:
+            return None
+        data, ts = entry
+        if time.monotonic() - ts > TWITTER_CACHE_TTL:
+            self._tweet_cache.pop(tweet_id, None)
+            return None
+        return data
+
+    def _set_cached_tweet(self, tweet_id: str, data: TweetData):
+        if len(self._tweet_cache) >= TWITTER_CACHE_MAX:
+            self._tweet_cache.pop(next(iter(self._tweet_cache)), None)
+        self._tweet_cache[tweet_id] = (data, time.monotonic())
+
+    async def fetch_tweet(self, tweet_id: str, use_cache: bool = True) -> TweetData | None:
+        """
+        Fetches normalized tweet JSON:
+        1) api.vxtwitter.com/i/status/<id> (primary — handles 18+, >10 media, GIFs)
+        2) api.fxtwitter.com/2/status/<id> (fallback if vxtwitter fails or is challenged)
+        """
+        if use_cache:
+            cached = self._get_cached_tweet(tweet_id)
+            if cached is not None:
+                return cached
+
+        if not self.http_session or self.http_session.closed:
+            return None
+
+        headers = {
+            "User-Agent": TWITTER_API_UA,
+            "Accept": "application/json",
+        }
+
+        # 1) Primary: api.vxtwitter.com
+        try:
+            async with self.http_session.get(
+                f"https://api.vxtwitter.com/i/status/{tweet_id}",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    raw_text = await resp.text(errors="ignore")
+                    if raw_text.lstrip().startswith("{"):
+                        import json
+
+                        parsed = _parse_vxtwitter(json.loads(raw_text), tweet_id)
+                        if parsed is not None:
+                            self._set_cached_tweet(tweet_id, parsed)
+                            return parsed
+                    else:
+                        print(f"[twitter] vxtwitter returned non-JSON for #{tweet_id} (Cloudflare challenge?)")
+                else:
+                    print(f"[twitter] vxtwitter HTTP {resp.status} for #{tweet_id}")
+        except Exception as e:
+            print(f"[twitter] vxtwitter error for #{tweet_id}: {e}")
+
+        # 2) Fallback: api.fxtwitter.com v2
+        try:
+            async with self.http_session.get(
+                f"https://api.fxtwitter.com/2/status/{tweet_id}",
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    parsed = _parse_fxtwitter_v2(data, tweet_id)
+                    if parsed is not None:
+                        self._set_cached_tweet(tweet_id, parsed)
+                        return parsed
+                else:
+                    print(f"[twitter] fxtwitter HTTP {resp.status} for #{tweet_id}")
+        except Exception as e:
+            print(f"[twitter] fxtwitter error for #{tweet_id}: {e}")
+
+        return None
+
+    async def _convert_mp4_to_gif_file(
+        self,
+        mp4_url: str,
+        max_bytes: int,
+        filename: str,
+        spoiler: bool = False,
+    ) -> discord.File | None:
+        """
+        Downloads an X silent GIF MP4 and converts it to a real looping .gif via ffmpeg.
+        Returns None (triggering .mp4 fallback) if ffmpeg is missing, fails, or exceeds max_bytes.
+        """
+        if not shutil.which("ffmpeg") or not self.http_session or self.http_session.closed:
+            return None
+
+        max_download_bytes = 25 * 1024 * 1024
+        try:
+            async with self.http_session.get(
+                mp4_url,
+                headers={"User-Agent": TWITTER_API_UA},
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as resp:
+                if resp.status < 200 or resp.status >= 300:
+                    return None
+                content_len = resp.headers.get("Content-Length")
+                if content_len and content_len.isdigit() and int(content_len) > max_download_bytes:
+                    return None
+                mp4_bytes = await resp.read()
+                if len(mp4_bytes) > max_download_bytes:
+                    return None
+        except Exception as e:
+            print(f"[twitter gif] MP4 download error: {e}")
+            return None
+
+        def _convert_sync_dir() -> str:
+            return tempfile.mkdtemp(prefix="twgif_")
+
+        tmp_dir = _convert_sync_dir()
+        try:
+            in_path = os.path.join(tmp_dir, "input.mp4")
+            out_path = os.path.join(tmp_dir, "output.gif")
+            with open(in_path, "wb") as f:
+                f.write(mp4_bytes)
+
+            # Pass 1: crisp 480px @ 15fps
+            ok = await _run_ffmpeg_gif(in_path, out_path, fps=15, max_width=480, max_colors=256)
+            if ok and os.path.getsize(out_path) <= max_bytes:
+                with open(out_path, "rb") as f:
+                    return discord.File(io.BytesIO(f.read()), filename=filename, spoiler=spoiler)
+
+            # Pass 2: smaller 320px @ 12fps if Pass 1 exceeded upload limit
+            ok = await _run_ffmpeg_gif(in_path, out_path, fps=12, max_width=320, max_colors=128)
+            if ok and os.path.getsize(out_path) <= max_bytes:
+                with open(out_path, "rb") as f:
+                    return discord.File(io.BytesIO(f.read()), filename=filename, spoiler=spoiler)
+
+            if ok:
+                print(
+                    f"[twitter gif] Converted GIF too large ({os.path.getsize(out_path)} > {max_bytes}), falling back to MP4"
+                )
+            return None
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    async def _resolve_media_items(
+        self,
+        media_slice: list[TweetMedia],
+        max_total_bytes: int,
+        spoiler: bool,
+        prefix: str = "tw",
+    ) -> tuple[list[discord.MediaGalleryItem], list[discord.File]]:
+        """
+        Resolves a list of TweetMedia into MediaGalleryItems + optional uploaded GIF Files.
+        GIFs are converted concurrently; any failure/oversize cleanly falls back to the raw MP4 URL.
+        """
+        gif_indices = [i for i, m in enumerate(media_slice) if m.kind == "gif"]
+        per_gif_budget = max_total_bytes // max(len(gif_indices), 1)
+
+        gif_results: dict[int, discord.File] = {}
+        if gif_indices:
+            tasks = [
+                self._convert_mp4_to_gif_file(
+                    media_slice[i].url,
+                    max_bytes=per_gif_budget,
+                    filename=f"{prefix}_{i}.gif",
+                    spoiler=spoiler,
+                )
+                for i in gif_indices
+            ]
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for idx, res in zip(gif_indices, results):
+                if isinstance(res, discord.File):
+                    gif_results[idx] = res
+
+        gallery_items: list[discord.MediaGalleryItem] = []
+        files: list[discord.File] = []
+
+        for i, m in enumerate(media_slice):
+            desc = _truncate(m.alt_text, 1024) if m.alt_text else None
+            if i in gif_results:
+                gif_file = gif_results[i]
+                files.append(gif_file)
+                gallery_items.append(
+                    discord.MediaGalleryItem(
+                        media=f"attachment://{gif_file.filename}",
+                        description=desc,
+                        spoiler=spoiler,
+                    )
+                )
+            else:
+                gallery_items.append(
+                    discord.MediaGalleryItem(
+                        media=m.url,
+                        description=desc,
+                        spoiler=spoiler,
+                    )
+                )
+
+        return gallery_items, files
+
+    async def build_tweet_layout_view(
+        self,
+        tweet: TweetData,
+        page: int = 0,
+        spoiler: bool = False,
+        guild_filesize_limit: int = 10 * 1024 * 1024,
+        mentions: list[str] | None = None,
+        existing_mention_line: str | None = None,
+    ) -> tuple[discord.ui.LayoutView, list[discord.File], list[str]]:
+        """
+        Builds a Components V2 LayoutView using the Hybrid Quote Tweet layout,
+        stateless pagination (>10 media), and MP4->GIF conversion.
+        Returns (view, files, overflow_mentions).
+        """
+        total_media = len(tweet.media)
+        total_pages = max(1, (total_media + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
+        page = max(0, min(page, total_pages - 1))
+
+        start = page * TWITTER_MEDIA_PER_PAGE
+        page_media = tweet.media[start : start + TWITTER_MEDIA_PER_PAGE]
+
+        quote = tweet.quote
+        separate_qt = quote is not None and _qt_needs_separate_container(quote)
+        qt_media_slice = quote.media[:TWITTER_MEDIA_PER_PAGE] if (separate_qt and quote) else []
+
+        # Reserve budget across outer + QT GIF conversions in the same message
+        total_gif_slots = sum(1 for m in page_media if m.kind == "gif") + sum(
+            1 for m in qt_media_slice if m.kind == "gif"
+        )
+        max_total_bytes = max(guild_filesize_limit - 256 * 1024, 1024 * 1024)
+        outer_bytes = (
+            int(max_total_bytes * (sum(1 for m in page_media if m.kind == "gif") / total_gif_slots))
+            if total_gif_slots > 0
+            else max_total_bytes
+        )
+        qt_bytes = max_total_bytes - outer_bytes if total_gif_slots > 0 else max_total_bytes
+
+        outer_items, outer_files = await self._resolve_media_items(
+            page_media, max_total_bytes=max(outer_bytes, 256 * 1024), spoiler=spoiler, prefix=f"tw{page}"
+        )
+        qt_items: list[discord.MediaGalleryItem] = []
+        qt_files: list[discord.File] = []
+        if separate_qt and qt_media_slice:
+            qt_items, qt_files = await self._resolve_media_items(
+                qt_media_slice, max_total_bytes=max(qt_bytes, 256 * 1024), spoiler=spoiler, prefix="qt"
+            )
+
+        all_files = outer_files + qt_files
+        budget = _V2_MAX_TEXT_BUDGET
+
+        def _take(text: str, max_single: int) -> str:
+            nonlocal budget
+            clipped = _truncate(text, min(max_single, budget))
+            budget -= len(clipped)
+            return clipped
+
+        view = discord.ui.LayoutView(timeout=None)
+        outer_container = discord.ui.Container(
+            accent_colour=discord.Colour(TWITTER_ACCENT_COLOR),
+            spoiler=spoiler,
+        )
+
+        # Header + body section with author PFP thumbnail
+        header_txt = _take(
+            f"**[{tweet.author_name}]({tweet.url})** • [@{tweet.author_handle}](https://x.com/{tweet.author_handle})",
+            300,
+        )
+        header_displays: list[discord.ui.TextDisplay] = [discord.ui.TextDisplay(header_txt)]
+        if tweet.text:
+            body_txt = _take(tweet.text, 1800)
+            if body_txt:
+                header_displays.append(discord.ui.TextDisplay(body_txt))
+
+        if tweet.author_avatar:
+            outer_container.add_item(
+                discord.ui.Section(
+                    *header_displays,
+                    accessory=discord.ui.Thumbnail(
+                        media=tweet.author_avatar,
+                        description=f"@{tweet.author_handle}",
+                        spoiler=spoiler,
+                    ),
+                )
+            )
+        else:
+            for d in header_displays:
+                outer_container.add_item(d)
+
+        # Outer MediaGallery (up to 10 items per page)
+        if outer_items:
+            outer_container.add_item(discord.ui.MediaGallery(*outer_items))
+
+        # Stateless Pagination ActionRow if >10 media items
+        if total_pages > 1:
+            flag = "1" if spoiler else "0"
+            prev_btn = discord.ui.Button(
+                label="◀",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"twpg:{tweet.tweet_id}:{page - 1}:{flag}",
+                disabled=(page <= 0),
+            )
+            info_btn = discord.ui.Button(
+                label=f"{page + 1}/{total_pages}",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"twpginfo:{tweet.tweet_id}",
+                disabled=True,
+            )
+            next_btn = discord.ui.Button(
+                label="▶",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"twpg:{tweet.tweet_id}:{page + 1}:{flag}",
+                disabled=(page >= total_pages - 1),
+            )
+            outer_container.add_item(discord.ui.ActionRow(prev_btn, info_btn, next_btn))
+
+        # Hybrid Quote Tweet — Inline cases (text-only OR 1 static image)
+        if quote is not None and not separate_qt:
+            outer_container.add_item(
+                discord.ui.Separator(spacing=discord.SeparatorSpacing.small, visible=True)
+            )
+            qt_header = _take(
+                f"-# Quoting **[{quote.author_name}]({quote.url})** (@{quote.author_handle})",
+                260,
+            )
+            outer_container.add_item(discord.ui.TextDisplay(qt_header))
+
+            qt_body_raw = quote.text or "*[No text]*"
+            qt_body = _take(qt_body_raw, 900)
+
+            # Case 2: 1 static image -> compact side thumbnail (X-style QT card)
+            if len(quote.media) == 1 and quote.media[0].kind == "image":
+                qt_img = quote.media[0]
+                outer_container.add_item(
+                    discord.ui.Section(
+                        discord.ui.TextDisplay(qt_body),
+                        accessory=discord.ui.Thumbnail(
+                            media=qt_img.url,
+                            description=_truncate(qt_img.alt_text, 1024) if qt_img.alt_text else None,
+                            spoiler=spoiler,
+                        ),
+                    )
+                )
+            # Case 1: text-only -> quoted author's PFP thumbnail
+            elif quote.author_avatar:
+                outer_container.add_item(
+                    discord.ui.Section(
+                        discord.ui.TextDisplay(qt_body),
+                        accessory=discord.ui.Thumbnail(
+                            media=quote.author_avatar,
+                            description=f"@{quote.author_handle}",
+                            spoiler=spoiler,
+                        ),
+                    )
+                )
+            else:
+                outer_container.add_item(discord.ui.TextDisplay(qt_body))
+
+            if quote.nested_quote_url:
+                outer_container.add_item(
+                    discord.ui.TextDisplay(_take(f"-# ↪ [Quoted post](<{quote.nested_quote_url}>)", 180))
+                )
+        elif quote is None and tweet.nested_quote_url:
+            outer_container.add_item(
+                discord.ui.TextDisplay(_take(f"-# ↪ [Quoted post](<{tweet.nested_quote_url}>)", 180))
+            )
+
+        # Compact footer line
+        footer_parts: list[str] = [f"[X](<{tweet.url}>)"]
+        if total_media > TWITTER_MEDIA_PER_PAGE:
+            end = start + len(page_media)
+            footer_parts.append(f"Media {start + 1}–{end} of {total_media}")
+        if tweet.date_epoch:
+            footer_parts.append(f"<t:{tweet.date_epoch}:R>")
+        footer_txt = _take("-# " + " • ".join(footer_parts), 200)
+        if footer_txt:
+            outer_container.add_item(discord.ui.TextDisplay(footer_txt))
+
+        view.add_item(outer_container)
+
+        # Hybrid Quote Tweet — Case 3: 2+ images OR video/gif -> separate second Container
+        if separate_qt and quote is not None:
+            qt_container = discord.ui.Container(
+                accent_colour=discord.Colour(TWITTER_QUOTE_ACCENT_COLOR),
+                spoiler=spoiler,
+            )
+            qt_header = _take(
+                f"-# Quoting **[{quote.author_name}]({quote.url})** (@{quote.author_handle})",
+                260,
+            )
+            qt_container.add_item(discord.ui.TextDisplay(qt_header))
+
+            qt_body_txt = _take(quote.text, 900) if quote.text else ""
+            if quote.author_avatar and qt_body_txt:
+                qt_container.add_item(
+                    discord.ui.Section(
+                        discord.ui.TextDisplay(qt_body_txt),
+                        accessory=discord.ui.Thumbnail(
+                            media=quote.author_avatar,
+                            description=f"@{quote.author_handle}",
+                            spoiler=spoiler,
+                        ),
+                    )
+                )
+            elif qt_body_txt:
+                qt_container.add_item(discord.ui.TextDisplay(qt_body_txt))
+
+            if qt_items:
+                qt_container.add_item(discord.ui.MediaGallery(*qt_items))
+
+            extra_qt_media = len(quote.media) - len(qt_media_slice)
+            if extra_qt_media > 0:
+                qt_container.add_item(
+                    discord.ui.TextDisplay(
+                        _take(f"-# *+{extra_qt_media} more media item(s) — [view post](<{quote.url}>)*", 180)
+                    )
+                )
+            if quote.nested_quote_url:
+                qt_container.add_item(
+                    discord.ui.TextDisplay(_take(f"-# ↪ [Quoted post](<{quote.nested_quote_url}>)", 180))
+                )
+
+            view.add_item(qt_container)
+
+        # Fused !t mention line (outside container)
+        overflow_mentions: list[str] = []
+        if existing_mention_line:
+            kept = _truncate(existing_mention_line, budget)
+            if kept.startswith("-# ||") and kept.endswith("||"):
+                view.add_item(discord.ui.TextDisplay(kept))
+        elif mentions:
+            prefix = "-# ||"
+            suffix = "||"
+            inline_batch: list[str] = []
+            idx = 0
+            while idx < len(mentions) and len(inline_batch) < 70:
+                trial = " ".join([*inline_batch, mentions[idx]])
+                if len(prefix) + len(trial) + len(suffix) <= budget:
+                    inline_batch.append(mentions[idx])
+                    idx += 1
+                else:
+                    break
+            if inline_batch:
+                view.add_item(discord.ui.TextDisplay(f"{prefix}{' '.join(inline_batch)}{suffix}"))
+            overflow_mentions = mentions[idx:]
+
+        return view, all_files, overflow_mentions
+
+    async def handle_single_twitter_message(self, message: Message, is_test: bool = False):
+        """
+        Replaces Keto for single raw twitter.com / x.com / cunnyx.com status links:
+        - Fetches JSON via vxtwitter -> fxtwitter fallback
+        - Renders Components V2 card (Hybrid QT + pagination + MP4->GIF)
+        - Falls back to KV archive if deleted/unavailable, or fixvx.com on HTTP send error
+        """
+        link_matches = extract_link_matches(message.content)
+        if len(link_matches) != 1:
+            return
+
+        raw_url, url_match = link_matches[0]
+        from .config import RAW_TWEET_URL_RE
+
+        m = RAW_TWEET_URL_RE.search(raw_url)
+        if not m:
+            return
+
+        tweet_id = m.group(2)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
+        spoiler = has_blur_role or _is_link_spoilered(message.content, url_match)
+
+        allowed = (
+            discord.AllowedMentions.none()
+            if is_test
+            else discord.AllowedMentions(users=True, roles=False, everyone=False)
+        )
+
+        async def _get_pings():
+            async with self.action_lock:
+                return await self._get_emoji_tag_members_ref(message, include_author=is_test)
+
+        guild_limit = getattr(message.guild, "filesize_limit", 10 * 1024 * 1024)
+
+        async with message.channel.typing():
+            tweet_data, members_to_ping = await asyncio.gather(
+                self.fetch_tweet(tweet_id),
+                _get_pings(),
+            )
+            mentions = [mem.mention for mem in members_to_ping]
+
+            if tweet_data is not None:
+                view, files, overflow_mentions = await self.build_tweet_layout_view(
+                    tweet=tweet_data,
+                    page=0,
+                    spoiler=spoiler,
+                    guild_filesize_limit=guild_limit,
+                    mentions=mentions,
+                )
+
+                try:
+                    sent_msg = await message.reply(
+                        view=view,
+                        files=files if files else discord.utils.MISSING,
+                        allowed_mentions=allowed,
+                        mention_author=False,
+                        silent=is_test,
+                    )
+                    for i in range(0, len(overflow_mentions), 70):
+                        chunk = f"-# ||{' '.join(overflow_mentions[i : i + 70])}||"
+                        await message.reply(
+                            content=chunk,
+                            allowed_mentions=allowed,
+                            mention_author=False,
+                            silent=is_test,
+                        )
+                    self._issue_suppression_token(message, source="relay", reply_id=sent_msg.id)
+                    if not is_test and message.guild and message.guild.id == ARCHIVE_PRUNE_GUILD_ID:
+                        asyncio.create_task(self._delete_archived_tweet(tweet_id, message.guild.id))
+                    return
+                except discord.HTTPException as e:
+                    print(f"[twitter] Components V2 send failed for #{tweet_id}: HTTP {e.status}: {e}")
+
+        # Fallback 1: KV dead-tweet archive
+        archive_url = await self._get_archived_tweet_url(tweet_id)
+        if archive_url:
+            display_url = format_masked_link(1, archive_url, spoiler=spoiler)
+            chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
+            first_reply_id: int | None = None
+            for chunk in chunks:
+                sent = await message.reply(
+                    content=chunk,
+                    allowed_mentions=allowed,
+                    mention_author=False,
+                    silent=is_test,
+                )
+                if first_reply_id is None:
+                    first_reply_id = sent.id
+            print(
+                f"[tweet archive][KEEP] Posted archive fallback {archive_url} "
+                f"for dead tweet #{tweet_id} (saved copy kept for 90-day TTL)"
+            )
+            self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
+            return
+
+        # Fallback 2: fixvx.com masked link so the tweet still has a chance to embed
+        fixed_url = fix_social_links(raw_url)
+        display_url = format_masked_link(1, fixed_url, spoiler=spoiler)
+        chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
+        first_reply_id = None
+        for chunk in chunks:
+            sent = await message.reply(
+                content=chunk,
+                allowed_mentions=allowed,
+                mention_author=False,
+                silent=is_test,
+            )
+            if first_reply_id is None:
+                first_reply_id = sent.id
+            self._schedule_dead_tweet_check(sent, is_test=is_test)
+        self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
+
+    async def handle_twitter_page_interaction(self, interaction: discord.Interaction):
+        """Stateless handler for twpg:<tweet_id>:<page>:<spoiler_flag> buttons."""
+        custom_id = (interaction.data or {}).get("custom_id", "")
+        parts = custom_id.split(":")
+        if len(parts) != 4:
+            return
+
+        _, tweet_id, page_str, flag = parts
+        try:
+            page = int(page_str)
+        except ValueError:
+            return
+        spoiler = flag == "1"
+
+        await interaction.response.defer()
+
+        tweet_data = await self.fetch_tweet(tweet_id)
+        if tweet_data is None:
+            await interaction.followup.send(
+                "❌ Could not reload this tweet (it may have been deleted).",
+                ephemeral=True,
+            )
+            return
+
+        guild_limit = getattr(interaction.guild, "filesize_limit", 10 * 1024 * 1024)
+        existing_mention_line = _extract_existing_mention_line(interaction.message)
+
+        view, files, _ = await self.build_tweet_layout_view(
+            tweet=tweet_data,
+            page=page,
+            spoiler=spoiler,
+            guild_filesize_limit=guild_limit,
+            existing_mention_line=existing_mention_line,
+        )
+
+        try:
+            await interaction.edit_original_response(
+                view=view,
+                attachments=files,
+            )
+        except discord.HTTPException as e:
+            print(f"[twitter page] Failed to update message for #{tweet_id}: HTTP {e.status}: {e}")
+            await interaction.followup.send(
+                f"❌ Failed to switch page: HTTP {e.status}",
+                ephemeral=True,
+            )

@@ -93,7 +93,7 @@ EMOJI_TRAIT_MAP: dict[str, int] = {
 # Matches raw social domains AND fixed/alternative embed domains (used for BLUR_ROLE_ID)
 SOCIAL_LINK_RE = re.compile(
     r'https?://(?:'
-    r'(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)|'
+    r'(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)|'
     r'(?:[a-z0-9-]+\.)?(?:tiktok\.com|tnktok\.com|kktiktok\.com|vxtiktok\.com|fxtiktok\.com)|'
     r'(?:[a-z0-9-]+\.)?(?:instagram\.com|toinstagram\.com|ddinstagram\.com|kkinstagram\.com|eeinstagram\.com|vxinstagram\.com)|'
     r'(?:[a-z0-9-]+\.)?(?:reddit\.com|vxreddit\.com|rxddit\.com|ddreddit\.com)'
@@ -103,7 +103,13 @@ SOCIAL_LINK_RE = re.compile(
 
 # Matches Twitter/X & Twitter-fixer status URLs
 TWEET_URL_RE = re.compile(
-    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|)]*',
+    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|)]*',
+    re.IGNORECASE,
+)
+
+# Matches raw Twitter/X/cunnyx status URLs that our bot fixes directly (replaces Keto)
+RAW_TWEET_URL_RE = re.compile(
+    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|)]*',
     re.IGNORECASE,
 )
 
@@ -185,3 +191,13 @@ GELBOORU_CACHE_MAX = 500
 
 SUPPRESS_MAX_ATTEMPTS = 10
 SUPPRESS_CHECK_INTERVALS = (1.0, 1.5, 2.5, 5.0)  # Checks at t=1.0s, 2.5s, 5.0s, 10.0s
+
+# ==========================================
+# TWITTER / X NATIVE COMPONENTS V2 FIXER
+# ==========================================
+TWITTER_API_UA = "DiscordRepostBot/1.0"
+TWITTER_CACHE_TTL = 60 * 60  # 1 hour (keeps pagination instant)
+TWITTER_CACHE_MAX = 200
+TWITTER_MEDIA_PER_PAGE = 10
+TWITTER_ACCENT_COLOR = 0x1D9BF0        # Outer tweet border (X blue)
+TWITTER_QUOTE_ACCENT_COLOR = 0x536471  # Quoted tweet border (muted slate)
