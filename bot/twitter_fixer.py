@@ -627,6 +627,115 @@ class TwitterFixerMixin:
     # ------------------------------------------
     # GEMINI TRANSLATION
     # ------------------------------------------
+    async def _translate_tweet_openrouter(self, tweet: TweetData) -> dict[str, str] | None:
+        """
+        Translates tweet.text (and tweet.quote.text if present) to natural English via OpenRouter.
+        Model list is controlled by OPENROUTER_MODELS (comma-separated) or OPENROUTER_MODEL in env,
+        defaulting to z-ai/glm-5.3:free -> google/gemma-4-26b-a4b-it:free.
+        Returns {"main": str, "quote": str, "source_lang": str, "model": str} or None.
+        """
+        api_key = os.getenv("OPENROUTER_API_KEY", "").strip()
+        if not api_key or not self.http_session or self.http_session.closed:
+            return None
+
+        default_models = ["z-ai/glm-5.3:free", "google/gemma-4-26b-a4b-it:free"]
+        raw_list = os.getenv("OPENROUTER_MODELS", "").strip()
+        single_override = os.getenv("OPENROUTER_MODEL", "").strip()
+        if raw_list:
+            models_to_try = [m.strip() for m in raw_list.split(",") if m.strip()]
+        elif single_override:
+            models_to_try = [single_override]
+        else:
+            models_to_try = default_models
+        models_to_try = list(dict.fromkeys(models_to_try))
+        if not models_to_try:
+            return None
+
+        user_payload = {
+            "main": tweet.text or "",
+            "quote": tweet.quote.text if tweet.quote else "",
+        }
+        system_prompt = (
+            "Translate the provided social media post fields ('main' and 'quote') into natural English. "
+            "Preserve tone, slang, emojis, line breaks, @mentions, hashtags, and URLs. "
+            "If a field is already in English or empty, return it as-is. "
+            "Also include 'source_lang' with the primary non-English language name in English "
+            "(e.g. 'Japanese', 'Vietnamese', 'Chinese', 'Korean', 'Spanish'). "
+            "If all text is already in English, set 'source_lang' to 'English'. "
+            "If unknown (e.g. only emojis/symbols), set 'source_lang' to ''. "
+            "Do not add explanations or commentary. "
+            "Respond strictly with a JSON object having keys 'main', 'quote', and 'source_lang'."
+        )
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "X-Title": "Discord Repost Bot",
+        }
+
+        for model in models_to_try:
+            body = {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                ],
+                "temperature": 0.2,
+            }
+            try:
+                async with self.http_session.post(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    json=body,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    raw_body = await resp.text(errors="ignore")
+                    if resp.status in (404, 429, 500, 502, 503, 504):
+                        print(f"[twitter translate] OpenRouter {model} HTTP {resp.status} (trying next): {raw_body[:180]}")
+                        continue
+                    if resp.status < 200 or resp.status >= 300:
+                        print(f"[twitter translate] OpenRouter {model} HTTP {resp.status}: {raw_body[:200]}")
+                        return None
+                    data = json.loads(raw_body)
+            except Exception as e:
+                print(f"[twitter translate] OpenRouter {model} error for #{tweet.tweet_id}: {type(e).__name__}: {e}")
+                continue
+
+            choices = data.get("choices") or []
+            if not choices:
+                continue
+            content = str((choices[0].get("message") or {}).get("content") or "").strip()
+            if not content:
+                continue
+
+            # Strip <think>...</think> blocks or accidental code fences
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+            content = re.sub(r'^```(?:json)?\s*|\s*```$', '', content, flags=re.IGNORECASE).strip()
+
+            json_match = re.search(r"\{.*\}", content, flags=re.S)
+            if not json_match:
+                print(f"[twitter translate] OpenRouter {model} non-JSON output for #{tweet.tweet_id}")
+                continue
+
+            try:
+                parsed = json.loads(json_match.group(0))
+                actual_model = str(data.get("model") or model)
+                short_name = actual_model.split("/")[-1].removesuffix(":free")
+                return {
+                    "main": str(parsed.get("main") if parsed.get("main") is not None else tweet.text),
+                    "quote": str(
+                        parsed.get("quote")
+                        if parsed.get("quote") is not None
+                        else (tweet.quote.text if tweet.quote else "")
+                    ),
+                    "source_lang": str(parsed.get("source_lang") or "").strip(),
+                    "model": f"OpenRouter ({short_name})",
+                }
+            except Exception as e:
+                print(f"[twitter translate] OpenRouter {model} JSON parse error for #{tweet.tweet_id}: {e}")
+                continue
+
+        return None
+
     async def _translate_tweet_deepl(self, tweet: TweetData) -> dict[str, str] | None:
         """
         Translates tweet.text (and tweet.quote.text if present) to English via DeepL API
@@ -873,9 +982,11 @@ class TwitterFixerMixin:
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
 
         # Tiers 1 & 2: Gemini (helium -> flash-lite)
-        if mode not in ("deepl", "google") and api_key and self.http_session and not self.http_session.closed:
+        if mode not in ("openrouter", "deepl", "google") and api_key and self.http_session and not self.http_session.closed:
             primary = os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
-            models_to_try = list(dict.fromkeys([primary, *GEMINI_FALLBACK_MODELS]))
+            raw_g_fb = os.getenv("GEMINI_FALLBACK_MODELS", "").strip()
+            g_fallbacks = [m.strip() for m in raw_g_fb.split(",") if m.strip()] if raw_g_fb else list(GEMINI_FALLBACK_MODELS)
+            models_to_try = list(dict.fromkeys([primary, *g_fallbacks]))
 
             user_payload = {
                 "main": tweet.text or "",
@@ -960,7 +1071,15 @@ class TwitterFixerMixin:
                 self._set_cached_translation(tweet.tweet_id, result)
                 return result
 
-        # Tier 3: DeepL API
+        # Tier 3: OpenRouter (env: OPENROUTER_MODELS)
+        if mode not in ("deepl", "google"):
+            or_result = await self._translate_tweet_openrouter(tweet)
+            if or_result is not None:
+                print(f"[twitter translate] Used {or_result['model']} for #{tweet.tweet_id}")
+                self._set_cached_translation(tweet.tweet_id, or_result)
+                return or_result
+
+        # Tier 4: DeepL API
         if mode != "google":
             deepl_result = await self._translate_tweet_deepl(tweet)
             if deepl_result is not None:
@@ -968,7 +1087,7 @@ class TwitterFixerMixin:
                 self._set_cached_translation(tweet.tweet_id, deepl_result)
                 return deepl_result
 
-        # Tier 4: Google Translate (last-resort, never refuses, no API key)
+        # Tier 5: Google Translate (last-resort, never refuses, no API key)
         generic_result = await self._translate_tweet_generic(tweet)
         if generic_result is not None:
             print(f"[twitter translate] Used Google Translate for #{tweet.tweet_id}")
