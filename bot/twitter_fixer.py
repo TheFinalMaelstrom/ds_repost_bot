@@ -477,6 +477,56 @@ def _is_tweet_fully_english(tweet: TweetData) -> bool:
     return True
 
 
+_LANG_CODE_NAMES = {
+    "ar": "Arabic",
+    "bg": "Bulgarian",
+    "ca": "Catalan",
+    "cs": "Czech",
+    "da": "Danish",
+    "de": "German",
+    "el": "Greek",
+    "en": "English",
+    "es": "Spanish",
+    "fa": "Persian",
+    "fi": "Finnish",
+    "fr": "French",
+    "he": "Hebrew",
+    "hi": "Hindi",
+    "hr": "Croatian",
+    "hu": "Hungarian",
+    "id": "Indonesian",
+    "it": "Italian",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "ms": "Malay",
+    "nl": "Dutch",
+    "no": "Norwegian",
+    "pl": "Polish",
+    "pt": "Portuguese",
+    "ro": "Romanian",
+    "ru": "Russian",
+    "sv": "Swedish",
+    "th": "Thai",
+    "tl": "Tagalog",
+    "tr": "Turkish",
+    "uk": "Ukrainian",
+    "vi": "Vietnamese",
+    "zh": "Chinese",
+    "zh-cn": "Chinese (Simplified)",
+    "zh-tw": "Chinese (Traditional)",
+}
+
+
+def _lang_code_to_name(code: str) -> str:
+    norm = (code or "").strip().lower()
+    if not norm:
+        return ""
+    if norm in _LANG_CODE_NAMES:
+        return _LANG_CODE_NAMES[norm]
+    base = norm.split("-", 1)[0]
+    return _LANG_CODE_NAMES.get(base, norm.upper())
+
+
 class TwitterFixerMixin:
     # ------------------------------------------
     # CACHING
@@ -577,11 +627,137 @@ class TwitterFixerMixin:
     # ------------------------------------------
     # GEMINI TRANSLATION
     # ------------------------------------------
+    async def _translate_text_generic(self, text: str) -> tuple[str, str] | None:
+        """
+        Translates arbitrary text to English via non-LLM machine translation endpoints
+        (no content refusals, no API key). Returns (translated_text, source_lang_name) or None.
+        """
+        if not text.strip():
+            return "", ""
+        if not self.http_session or self.http_session.closed:
+            return None
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+
+        # Endpoint 1: translate.googleapis.com/translate_a/single
+        try:
+            async with self.http_session.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={
+                    "client": "gtx",
+                    "sl": "auto",
+                    "tl": "en",
+                    "dt": "t",
+                    "q": text[:4000],
+                },
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    if isinstance(data, list) and data and isinstance(data[0], list):
+                        translated = "".join(
+                            seg[0]
+                            for seg in data[0]
+                            if isinstance(seg, list) and seg and isinstance(seg[0], str)
+                        ).strip()
+                        lang_code = data[2] if len(data) > 2 and isinstance(data[2], str) else ""
+                        if translated:
+                            return translated, _lang_code_to_name(lang_code)
+                else:
+                    print(f"[twitter translate] gtx HTTP {resp.status}")
+        except Exception as e:
+            print(f"[twitter translate] gtx error: {type(e).__name__}: {e}")
+
+        # Endpoint 2: clients5.google.com/translate_a/t (fallback if gtx 429s/fails)
+        try:
+            async with self.http_session.get(
+                "https://clients5.google.com/translate_a/t",
+                params={
+                    "client": "dict-chrome-ex",
+                    "sl": "auto",
+                    "tl": "en",
+                    "q": text[:4000],
+                },
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json(content_type=None)
+                    translated = ""
+                    lang_code = ""
+                    if isinstance(data, list) and data:
+                        first = data[0]
+                        if isinstance(first, list) and first:
+                            translated = str(first[0]).strip()
+                            if len(first) > 1 and isinstance(first[1], str):
+                                lang_code = first[1]
+                        elif isinstance(first, str):
+                            translated = first.strip()
+                    if translated:
+                        return translated, _lang_code_to_name(lang_code)
+                else:
+                    print(f"[twitter translate] clients5 HTTP {resp.status}")
+        except Exception as e:
+            print(f"[twitter translate] clients5 error: {type(e).__name__}: {e}")
+
+        return None
+
+    async def _translate_tweet_generic(self, tweet: TweetData) -> dict[str, str] | None:
+        """Translates main + quote text via generic machine translator (never refuses)."""
+        main_needs = bool(tweet.text.strip()) and not _is_part_english_or_empty(tweet.text, tweet.lang)
+        quote_needs = (
+            tweet.quote is not None
+            and bool(tweet.quote.text.strip())
+            and not _is_part_english_or_empty(tweet.quote.text, tweet.quote.lang)
+        )
+
+        tasks = []
+        keys = []
+        if main_needs:
+            keys.append("main")
+            tasks.append(self._translate_text_generic(tweet.text))
+        if quote_needs and tweet.quote is not None:
+            keys.append("quote")
+            tasks.append(self._translate_text_generic(tweet.quote.text))
+
+        if not tasks:
+            return {"main": tweet.text or "", "quote": tweet.quote.text if tweet.quote else "", "source_lang": "English", "model": "Google Translate"}
+
+        results = await asyncio.gather(*tasks)
+        out_main = tweet.text or ""
+        out_quote = tweet.quote.text if tweet.quote else ""
+        detected_langs: list[str] = []
+
+        for key, res in zip(keys, results):
+            if res is None:
+                return None
+            tr_text, tr_lang = res
+            if key == "main":
+                out_main = tr_text
+            else:
+                out_quote = tr_text
+            if tr_lang and tr_lang.lower() != "english":
+                detected_langs.append(tr_lang)
+
+        return {
+            "main": out_main,
+            "quote": out_quote,
+            "source_lang": detected_langs[0] if detected_langs else "",
+            "model": "Google Translate",
+        }
+
     async def translate_tweet(self, tweet: TweetData) -> dict[str, str] | None:
         """
-        Translates tweet.text (and tweet.quote.text if present) to natural English.
-        Tries GEMINI_MODEL (default gemini-helium) first, then falls back to
-        GEMINI_FALLBACK_MODELS (gemini-3.5-flash-lite) on 404/429/5xx or timeout.
+        Translates tweet.text (and tweet.quote.text if present) to English.
+        - If TRANSLATOR_MODE=google: uses Google Translate directly (zero refusals, no API key).
+        - Otherwise (default): tries Gemini models first, then falls back to Google Translate
+          on any refusal (SAFETY), timeout, 404/429/5xx, missing key, or parse error.
         Returns {"main": str, "quote": str, "source_lang": str, "model": str} or None on failure.
         """
         if not _has_translatable_text(tweet):
@@ -591,105 +767,106 @@ class TwitterFixerMixin:
         if cached is not None:
             return cached
 
+        mode = os.getenv("TRANSLATOR_MODE", "fallback").strip().lower()
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
-        if not api_key or not self.http_session or self.http_session.closed:
-            if not api_key:
-                print("[twitter translate] GEMINI_API_KEY is not configured in .env")
-            return None
 
-        primary = os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
-        models_to_try = list(dict.fromkeys([primary, *GEMINI_FALLBACK_MODELS]))
+        if mode != "google" and api_key and self.http_session and not self.http_session.closed:
+            primary = os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
+            models_to_try = list(dict.fromkeys([primary, *GEMINI_FALLBACK_MODELS]))
 
-        user_payload = {
-            "main": tweet.text or "",
-            "quote": tweet.quote.text if tweet.quote else "",
-        }
-        system_prompt = (
-            "Translate the provided social media post fields ('main' and 'quote') into natural English. "
-            "Preserve tone, slang, emojis, line breaks, @mentions, hashtags, and URLs. "
-            "If a field is already in English or empty, return it as-is. "
-            "Also include 'source_lang' with the primary non-English language name in English "
-            "(e.g. 'Japanese', 'Vietnamese', 'Chinese', 'Korean', 'Spanish'). "
-            "If all text is already in English, set 'source_lang' to 'English'. "
-            "If unknown (e.g. only emojis/symbols), set 'source_lang' to ''. "
-            "Do not add explanations or commentary. "
-            "Respond strictly with a JSON object having keys 'main', 'quote', and 'source_lang'."
-        )
-        body = {
-            "systemInstruction": {"parts": [{"text": system_prompt}]},
-            "contents": [{"role": "user", "parts": [{"text": json.dumps(user_payload, ensure_ascii=False)}]}],
-            "generationConfig": {
-                "thinkingConfig": {"thinkingLevel": "MINIMAL"},
-                "responseMimeType": "application/json",
-            },
-        }
+            user_payload = {
+                "main": tweet.text or "",
+                "quote": tweet.quote.text if tweet.quote else "",
+            }
+            system_prompt = (
+                "Translate the provided social media post fields ('main' and 'quote') into natural English. "
+                "Preserve tone, slang, emojis, line breaks, @mentions, hashtags, and URLs. "
+                "If a field is already in English or empty, return it as-is. "
+                "Also include 'source_lang' with the primary non-English language name in English "
+                "(e.g. 'Japanese', 'Vietnamese', 'Chinese', 'Korean', 'Spanish'). "
+                "If all text is already in English, set 'source_lang' to 'English'. "
+                "If unknown (e.g. only emojis/symbols), set 'source_lang' to ''. "
+                "Do not add explanations or commentary. "
+                "Respond strictly with a JSON object having keys 'main', 'quote', and 'source_lang'."
+            )
+            body = {
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": [{"role": "user", "parts": [{"text": json.dumps(user_payload, ensure_ascii=False)}]}],
+                "generationConfig": {
+                    "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                    "responseMimeType": "application/json",
+                },
+            }
 
-        for model in models_to_try:
-            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-            try:
-                async with self.http_session.post(
-                    endpoint,
-                    json=body,
-                    headers={
-                        "x-goog-api-key": api_key,
-                        "Content-Type": "application/json",
-                    },
-                    timeout=aiohttp.ClientTimeout(total=12 if model == primary else 15),
-                ) as resp:
-                    raw_body = await resp.text(errors="ignore")
-                    if resp.status in (404, 429, 500, 502, 503, 504):
-                        print(f"[twitter translate] {model} HTTP {resp.status} (trying next fallback): {raw_body[:180]}")
-                        continue
-                    if resp.status < 200 or resp.status >= 300:
-                        print(f"[twitter translate] {model} HTTP {resp.status}: {raw_body[:300]}")
-                        return None
-                    resp_json = json.loads(raw_body)
-            except Exception as e:
-                print(f"[twitter translate] {model} request error for #{tweet.tweet_id}: {type(e).__name__}: {e}")
-                continue
+            for model in models_to_try:
+                endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                try:
+                    async with self.http_session.post(
+                        endpoint,
+                        json=body,
+                        headers={
+                            "x-goog-api-key": api_key,
+                            "Content-Type": "application/json",
+                        },
+                        timeout=aiohttp.ClientTimeout(total=12 if model == primary else 15),
+                    ) as resp:
+                        raw_body = await resp.text(errors="ignore")
+                        if resp.status in (404, 429, 500, 502, 503, 504):
+                            print(f"[twitter translate] {model} HTTP {resp.status} (trying next fallback): {raw_body[:180]}")
+                            continue
+                        if resp.status < 200 or resp.status >= 300:
+                            print(f"[twitter translate] {model} HTTP {resp.status} (falling back to generic): {raw_body[:200]}")
+                            break
+                        resp_json = json.loads(raw_body)
+                except Exception as e:
+                    print(f"[twitter translate] {model} request error for #{tweet.tweet_id}: {type(e).__name__}: {e}")
+                    continue
 
-            candidates = resp_json.get("candidates") or []
-            if not candidates:
-                print(f"[twitter translate] {model} no candidates for #{tweet.tweet_id}: {resp_json}")
-                continue
+                candidates = resp_json.get("candidates") or []
+                if not candidates:
+                    print(f"[twitter translate] {model} no candidates for #{tweet.tweet_id} (falling back)")
+                    continue
 
-            parts = (candidates[0].get("content") or {}).get("parts") or []
-            text_out = "".join(
-                p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
-            ).strip()
-            if not text_out:
-                reason = candidates[0].get("finishReason", "UNKNOWN")
-                print(f"[twitter translate] {model} empty output for #{tweet.tweet_id} (finishReason={reason})")
-                if reason == "SAFETY":
-                    return None
-                continue
+                parts = (candidates[0].get("content") or {}).get("parts") or []
+                text_out = "".join(
+                    part.get("text", "") for part in parts if isinstance(part, dict) and not part.get("thought")
+                ).strip()
+                if not text_out:
+                    reason = candidates[0].get("finishReason", "UNKNOWN")
+                    print(f"[twitter translate] {model} refused/empty for #{tweet.tweet_id} (finishReason={reason}), falling back to generic")
+                    continue
 
-            text_out = re.sub(r'^```(?:json)?\s*|\s*```$', '', text_out.strip(), flags=re.IGNORECASE)
+                text_out = re.sub(r'^```(?:json)?\s*|\s*```$', '', text_out.strip(), flags=re.IGNORECASE)
 
-            try:
-                parsed = json.loads(text_out)
-                result = {
-                    "main": str(parsed.get("main") if parsed.get("main") is not None else tweet.text),
-                    "quote": str(
-                        parsed.get("quote")
-                        if parsed.get("quote") is not None
-                        else (tweet.quote.text if tweet.quote else "")
-                    ),
-                    "source_lang": str(parsed.get("source_lang") or "").strip(),
-                    "model": model,
-                }
-            except Exception as e:
-                print(f"[twitter translate] {model} JSON parse error for #{tweet.tweet_id}: {e} | raw={text_out[:200]}")
-                continue
+                try:
+                    parsed = json.loads(text_out)
+                    result = {
+                        "main": str(parsed.get("main") if parsed.get("main") is not None else tweet.text),
+                        "quote": str(
+                            parsed.get("quote")
+                            if parsed.get("quote") is not None
+                            else (tweet.quote.text if tweet.quote else "")
+                        ),
+                        "source_lang": str(parsed.get("source_lang") or "").strip(),
+                        "model": model,
+                    }
+                except Exception as e:
+                    print(f"[twitter translate] {model} JSON parse error for #{tweet.tweet_id}: {e}")
+                    continue
 
-            self._set_cached_translation(tweet.tweet_id, result)
-            return result
+                self._set_cached_translation(tweet.tweet_id, result)
+                return result
+
+        # Generic machine translator fallback (never refuses, no API key needed)
+        generic_result = await self._translate_tweet_generic(tweet)
+        if generic_result is not None:
+            print(f"[twitter translate] Used Google Translate for #{tweet.tweet_id}")
+            self._set_cached_translation(tweet.tweet_id, generic_result)
+            return generic_result
 
         return None
 
-    # ------------------------------------------
-    # MEDIA HELPERS (GIF CONVERSION & !m STITCH)
-    # ------------------------------------------
+
     async def _convert_mp4_to_gif_file(
         self,
         mp4_url: str,
