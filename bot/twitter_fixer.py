@@ -1040,14 +1040,23 @@ class TwitterFixerMixin:
                 header_displays.append(discord.ui.TextDisplay(body_txt))
 
         if tweet.author_avatar:
+            outer_thumb = (
+                discord.ui.Thumbnail(
+                    media=tweet.author_avatar,
+                    description=f"@{tweet.author_handle}",
+                    spoiler=spoiler,
+                )
+                if quote is not None
+                else SmallThumbnail(
+                    media=tweet.author_avatar,
+                    description=f"@{tweet.author_handle}",
+                    spoiler=spoiler,
+                )
+            )
             container.add_item(
                 discord.ui.Section(
                     *header_displays,
-                    accessory=SmallThumbnail(
-                        media=tweet.author_avatar,
-                        description=f"@{tweet.author_handle}",
-                        spoiler=spoiler,
-                    ),
+                    accessory=outer_thumb,
                 )
             )
         else:
