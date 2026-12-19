@@ -252,7 +252,7 @@ class CommandsMenuView(discord.ui.View):
             value=(
                 "`!roles` — Open the role selection menu.\n"
                 "`!commands` — Spawn this commands menu.\n"
-                "`!relay` — *Reply* to a message to relay it to the target thread "
+                "`!relay` — *Reply* to a message to relay it to the `#wind-catcher` "
                 "(also works by mentioning the bot with `relay`).\n"
                 "`!1`, `!2`, ... — *Reply* to a multi-link message to repost just that picked link."
             ),
