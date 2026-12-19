@@ -7,6 +7,7 @@ import discord
 from discord import Message, app_commands
 
 from .config import (
+    ARCHIVE_PRUNE_GUILD_ID,
     BLUR_ROLE_ID,
     PRUNE_ROLE_ID,
     RAW_TWEET_URL_RE,
@@ -16,10 +17,10 @@ from .config import (
 )
 from .emoji_tags import get_emoji_tag_members, handle_emoji_tags
 from .media_services import MediaServicesMixin
-from .roles_ui import MainRoleMenuView
+from .roles_ui import CommandsMenuView, MainRoleMenuView
 from .suppression import SuppressionMixin, SuppressionToken
 from .tweet_archive import TweetArchiveMixin
-from .twitter_fixer import TweetData, TwitterFixerMixin
+from .twitter_fixer import TweetData, TwitterFixerMixin, _has_translatable_text
 from .utils import (
     _is_link_spoilered,
     all_social_links_spoilered,
@@ -114,8 +115,9 @@ class MyClient(
             connector=connector,
             timeout=aiohttp.ClientTimeout(total=20),
         )
-        # Keeps !roles buttons working across bot restarts
+        # Keeps !roles and !commands buttons working across bot restarts
         self.add_view(MainRoleMenuView())
+        self.add_view(CommandsMenuView())
         try:
             synced = await self.tree.sync()
             print(f"Synced {len(synced)} slash command(s).")
@@ -450,9 +452,12 @@ class MyClient(
 
     async def handle_single_gelbooru_message(self, message: Message, is_test: bool = False):
         """
-        Uploads a single-link Gelbooru post to Cloudflare KV via the Worker,
-        replies with the fixed link as [[1]](url) (+ !t pings), and pairs it
-        with a SuppressionToken.
+        1) Fetches Gelbooru metadata once (source + bad_* metadata tags).
+        2) If source is valid, not flagged bad_*, and verified alive with media:
+           - Twitter/X source -> sends native Components V2 tweet card (supports !m, !en, !t, blur)
+           - TikTok/IG/Reddit source -> sends verified fixed social link
+        3) Otherwise (dead, suspended, Mastodon/niche/Pixiv, bad_* tag, or error):
+           - Seamlessly falls back to the Gelbooru Cloudflare KV embed card.
         """
         link_matches = extract_link_matches(message.content)
         if len(link_matches) != 1:
@@ -463,15 +468,118 @@ class MyClient(
         if not post_id:
             return
 
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
+        should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
+        merge_mode = bool(re.search(r'(?:^|\s)!m(?:\s|$)', message.content, re.IGNORECASE))
+        pre_translate = bool(re.search(r'(?:^|\s)!en(?:\s|$)', message.content, re.IGNORECASE))
+        allowed = (
+            discord.AllowedMentions.none()
+            if is_test
+            else discord.AllowedMentions(users=True, roles=False, everyone=False)
+        )
+        guild_limit = getattr(message.guild, "filesize_limit", 10 * 1024 * 1024)
+
         async def _get_pings():
             async with self.action_lock:
                 return await get_emoji_tag_members(message, include_author=is_test)
 
         async with message.channel.typing():
-            fixed_url, members_to_ping = await asyncio.gather(
-                self.fix_gelbooru_link(url),
+            meta, members_to_ping = await asyncio.gather(
+                self.fetch_gelbooru_metadata(post_id),
                 _get_pings(),
             )
+            mentions = [m.mention for m in members_to_ping]
+
+            raw_source = (meta.get("source") or "").strip()
+            src_links = extract_links(raw_source) if raw_source else []
+            source_url = src_links[0] if src_links else ""
+            bad_source = bool(meta.get("has_bad_source_tag"))
+
+            if source_url and not bad_source:
+                # Case A: Twitter/X source -> verify live AND has media, then render Components V2 card
+                tw_match = TWEET_URL_RE.search(source_url)
+                if tw_match:
+                    tweet_id = tw_match.group(2)
+                    tweet_data = await self.fetch_tweet(tweet_id)
+                    if tweet_data is not None and tweet_data.media:
+                        needs_translation = pre_translate and _has_translatable_text(tweet_data)
+                        cached_tr = self._get_cached_translation(tweet_id) if needs_translation else None
+                        pending_now = needs_translation and cached_tr is None
+
+                        view, files, overflow_mentions = await self.build_tweet_layout_view(
+                            tweet=tweet_data,
+                            page=0,
+                            spoiler=should_blur,
+                            guild_filesize_limit=guild_limit,
+                            mentions=mentions,
+                            merge_images=merge_mode,
+                            pre_translated=(cached_tr is not None),
+                            translation=cached_tr,
+                            translating_pending=pending_now,
+                        )
+                        try:
+                            sent_msg = await message.reply(
+                                view=view,
+                                files=files if files else discord.utils.MISSING,
+                                allowed_mentions=allowed,
+                                mention_author=False,
+                                silent=is_test,
+                            )
+                            for i in range(0, len(overflow_mentions), 70):
+                                chunk = f"-# ||{' '.join(overflow_mentions[i : i + 70])}||"
+                                await message.reply(
+                                    content=chunk,
+                                    allowed_mentions=allowed,
+                                    mention_author=False,
+                                    silent=is_test,
+                                )
+                            print(f"[gelbooru->source] Used live tweet #{tweet_id} for Gelbooru #{post_id}")
+                            self._issue_suppression_token(message, source="relay", reply_id=sent_msg.id)
+                            if not is_test and message.guild and message.guild.id == ARCHIVE_PRUNE_GUILD_ID:
+                                asyncio.create_task(self._delete_archived_tweet(tweet_id, message.guild.id))
+                            if pending_now:
+                                asyncio.create_task(
+                                    self._finish_pre_translation(
+                                        sent_msg=sent_msg,
+                                        tweet_data=tweet_data,
+                                        spoiler=should_blur,
+                                        guild_limit=guild_limit,
+                                        merge_mode=merge_mode,
+                                    )
+                                )
+                            return
+                        except discord.HTTPException as e:
+                            print(f"[gelbooru->source] Tweet card send failed ({e.status}), falling back to Gelbooru")
+                    else:
+                        print(f"[gelbooru->source] Tweet #{tweet_id} dead or no media; falling back to Gelbooru #{post_id}")
+
+                # Case B: Other supported social sites (TikTok/IG/Reddit) -> probe before using
+                elif SOCIAL_LINK_RE.search(source_url):
+                    fixed_source = fix_social_links(source_url)
+                    if await self._probe_embeddable_social_url(fixed_source):
+                        display_url = format_masked_link(1, fixed_source, spoiler=should_blur)
+                        chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
+                        first_reply_id: int | None = None
+                        for chunk in chunks:
+                            sent_msg = await message.reply(
+                                content=chunk,
+                                allowed_mentions=allowed,
+                                mention_author=False,
+                                silent=is_test,
+                            )
+                            if first_reply_id is None:
+                                first_reply_id = sent_msg.id
+                            self._schedule_tnktok_check(sent_msg)
+                        print(f"[gelbooru->source] Used verified social source for Gelbooru #{post_id}: {fixed_source}")
+                        self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
+                        return
+                    else:
+                        print(f"[gelbooru->source] Social source unembeddable; falling back to Gelbooru #{post_id}")
+            elif bad_source:
+                print(f"[gelbooru->source] Skipped source for Gelbooru #{post_id} (bad_* tag)")
+
+            # Fallback: existing Gelbooru KV embed card (reuses already-fetched metadata!)
+            fixed_url = await self.fix_gelbooru_link(url, prefetched=meta)
 
         if fixed_url == url:
             await message.reply(
@@ -482,19 +590,9 @@ class MyClient(
             )
             return
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
-        should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
         display_url = format_masked_link(1, fixed_url, spoiler=should_blur)
-
-        mentions = [m.mention for m in members_to_ping]
         chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
-
-        allowed = (
-            discord.AllowedMentions.none()
-            if is_test
-            else discord.AllowedMentions(users=True, roles=False, everyone=False)
-        )
-        first_reply_id: int | None = None
+        first_reply_id = None
         for chunk in chunks:
             sent_msg = await message.reply(
                 content=chunk,
@@ -580,7 +678,7 @@ class MyClient(
         content_lower = effective_content.lower()
 
         # ==========================================
-        # 1. COMMANDS (!roles, !relay)
+        # 1. COMMANDS (!roles, !commands, !relay)
         # ==========================================
         if content_lower.startswith("!roles"):
             embed = discord.Embed(
@@ -589,6 +687,15 @@ class MyClient(
                 color=discord.Color.blue()
             )
             await message.channel.send(embed=embed, view=MainRoleMenuView(), silent=is_test)
+            return
+
+        if content_lower.startswith("!commands"):
+            embed = discord.Embed(
+                title="Server Commands",
+                description="Click the button below to see all available `!` commands!",
+                color=discord.Color.blue(),
+            )
+            await message.channel.send(embed=embed, view=CommandsMenuView(), silent=is_test)
             return
 
         is_command = "relay" in content_lower and (

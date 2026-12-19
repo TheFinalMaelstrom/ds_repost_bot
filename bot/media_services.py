@@ -11,6 +11,7 @@ from discord import Message
 from .config import (
     BROWSER_UA,
     DISCORDBOT_UA,
+    GELBOORU_BAD_SOURCE_TAGS,
     GELBOORU_CACHE_MAX,
     GELBOORU_CACHE_TTL,
     MIME_MAP,
@@ -114,16 +115,21 @@ class MediaServicesMixin:
             self._gelbooru_cache.pop(next(iter(self._gelbooru_cache)), None)
         self._gelbooru_cache[post_id] = (fixed_url, time.monotonic())
 
-    async def _fetch_gelbooru_post(
-        self, post_id: str
-    ) -> tuple[str | None, str | None, str, str]:
+    async def fetch_gelbooru_metadata(self, post_id: str) -> dict:
         """
-        Fetches (primary_media_url, sample_media_url, title, desc) for a Gelbooru post.
-        Tries HTML scraping first (to preserve Artist/Character/Series tags),
-        then falls back to Gelbooru DAPI if GELBOORU_API_KEY & GELBOORU_USER_ID are configured.
+        Fetches metadata for a Gelbooru post in one request:
+        {primary_url, sample_url, title, desc, source, has_bad_source_tag}.
         """
+        empty = {
+            "primary_url": None,
+            "sample_url": None,
+            "title": f"Gelbooru Post #{post_id}",
+            "desc": "",
+            "source": "",
+            "has_bad_source_tag": False,
+        }
         if not self.http_session or self.http_session.closed:
-            return None, None, f"Gelbooru Post #{post_id}", ""
+            return empty
 
         page_url = f"https://gelbooru.com/index.php?page=post&s=view&id={post_id}"
         headers = {
@@ -141,7 +147,12 @@ class MediaServicesMixin:
                         artists = _extract_gelbooru_tags_by_class(page_html, "tag-type-artist", 3)
                         characters = _extract_gelbooru_tags_by_class(page_html, "tag-type-character", 3)
                         copyrights = _extract_gelbooru_tags_by_class(page_html, "tag-type-copyright", 2)
+                        meta_tags = _extract_gelbooru_tags_by_class(page_html, "tag-type-metadata", 50)
                         source = _extract_gelbooru_source(page_html)
+
+                        # Normalize "bad twitter id" (HTML) -> "bad_twitter_id"
+                        norm_meta = {t.strip().lower().replace(" ", "_") for t in meta_tags}
+                        has_bad_source_tag = bool(norm_meta & GELBOORU_BAD_SOURCE_TAGS)
 
                         title_parts: list[str] = []
                         if artists:
@@ -163,7 +174,14 @@ class MediaServicesMixin:
                         if source:
                             desc_lines.append(f"Source: {source}")
 
-                        return primary, sample, title, "\n".join(desc_lines)[:340]
+                        return {
+                            "primary_url": primary,
+                            "sample_url": sample,
+                            "title": title,
+                            "desc": "\n".join(desc_lines)[:340],
+                            "source": source,
+                            "has_bad_source_tag": has_bad_source_tag,
+                        }
         except Exception as e:
             print(f"[gelbooru] HTML fetch error for #{post_id}: {e}")
 
@@ -186,18 +204,67 @@ class MediaServicesMixin:
                             file_url = post.get("file_url")
                             sample_url = post.get("sample_url")
                             source = (post.get("source") or "").strip()
-                            tags = (post.get("tags") or "").strip()
-                            title = f"Gelbooru Post #{post_id}"
+                            tags_str = (post.get("tags") or "").strip()
+                            tag_set = {t.lower() for t in tags_str.split()}
+                            has_bad_source_tag = bool(tag_set & GELBOORU_BAD_SOURCE_TAGS)
+
                             desc_lines = []
                             if source:
                                 desc_lines.append(f"Source: {source}")
-                            if tags:
-                                desc_lines.append(f"Tags: {tags[:220]}")
-                            return file_url, sample_url, title, "\n".join(desc_lines)[:340]
+                            if tags_str:
+                                desc_lines.append(f"Tags: {tags_str[:220]}")
+                            return {
+                                "primary_url": file_url,
+                                "sample_url": sample_url,
+                                "title": f"Gelbooru Post #{post_id}",
+                                "desc": "\n".join(desc_lines)[:340],
+                                "source": source,
+                                "has_bad_source_tag": has_bad_source_tag,
+                            }
             except Exception as e:
                 print(f"[gelbooru] DAPI fallback error for #{post_id}: {e}")
 
-        return None, None, f"Gelbooru Post #{post_id}", ""
+        return empty
+
+    async def _fetch_gelbooru_post(
+        self, post_id: str
+    ) -> tuple[str | None, str | None, str, str]:
+        meta = await self.fetch_gelbooru_metadata(post_id)
+        return meta["primary_url"], meta["sample_url"], meta["title"], meta["desc"]
+
+    async def _probe_embeddable_social_url(self, fixed_url: str) -> bool:
+        """
+        Quick Discordbot probe for non-Twitter social fixer URLs (TikTok/IG/Reddit).
+        Returns True only if the page responds 2xx and exposes og/twitter media tags.
+        """
+        if not self.http_session or self.http_session.closed:
+            return False
+
+        # For tnktok, reuse the existing 18+/age-block checker
+        if "tnktok.com" in fixed_url.lower():
+            return not await self._is_tnktok_url_blocked_http(fixed_url)
+
+        try:
+            async with self.http_session.get(
+                fixed_url,
+                allow_redirects=True,
+                headers={"User-Agent": DISCORDBOT_UA},
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                if resp.status < 200 or resp.status >= 300:
+                    return False
+                html = (await resp.text(errors="ignore"))[:100_000]
+        except Exception:
+            return False
+
+        return bool(
+            _extract_meta_content(html, "og:video")
+            or _extract_meta_content(html, "og:video:url")
+            or _extract_meta_content(html, "og:video:secure_url")
+            or _extract_meta_content(html, "twitter:player:stream")
+            or _extract_meta_content(html, "og:image")
+            or _extract_meta_content(html, "twitter:image")
+        )
 
     async def _download_gelbooru_media(
         self, media_url: str
@@ -254,12 +321,15 @@ class MediaServicesMixin:
             print(f"[gelbooru] is.gd shorten failed: {e}")
         return long_url
 
-    async def fix_gelbooru_link(self, url: str) -> str:
+    async def fix_gelbooru_link(self, url: str, prefetched: dict | None = None) -> str:
         """
         Fixes a Gelbooru post link via Cloudflare Worker + KV:
         1) Uses in-memory cache if recently fixed.
         2) Tries fast Worker /ingest (Worker fetches directly from Gelbooru -> zero bot upload).
         3) Falls back to bot download + Worker /upload if /ingest isn't available or fails.
+
+        If `prefetched` (from fetch_gelbooru_metadata) is supplied, Gelbooru metadata is not
+        re-fetched — saves a redundant round-trip when falling back from source verification.
         """
         post_id = extract_gelbooru_post_id(url)
         if not post_id:
@@ -277,7 +347,13 @@ class MediaServicesMixin:
         if not self.http_session or self.http_session.closed:
             return url
 
-        primary_url, sample_url, title, desc = await self._fetch_gelbooru_post(post_id)
+        if prefetched is not None:
+            primary_url = prefetched.get("primary_url")
+            sample_url = prefetched.get("sample_url")
+            title = prefetched.get("title") or f"Gelbooru Post #{post_id}"
+            desc = prefetched.get("desc") or ""
+        else:
+            primary_url, sample_url, title, desc = await self._fetch_gelbooru_post(post_id)
         if not primary_url:
             print(f"[gelbooru] Could not find media URL for post #{post_id}")
             return url

@@ -101,15 +101,15 @@ SOCIAL_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Matches Twitter/X & Twitter-fixer status URLs
+# Matches Twitter/X & Twitter-fixer status URLs (incl. /i/web/status/...)
 TWEET_URL_RE = re.compile(
-    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|)]*',
+    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/((?:i/web|[^/\s<>|]+))/status/(\d+)[^\s<>|)]*',
     re.IGNORECASE,
 )
 
 # Matches raw Twitter/X/cunnyx status URLs that our bot fixes directly (replaces Keto)
 RAW_TWEET_URL_RE = re.compile(
-    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com)/([^/\s<>|]+)/status/(\d+)[^\s<>|)]*',
+    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com)/((?:i/web|[^/\s<>|]+))/status/(\d+)[^\s<>|)]*',
     re.IGNORECASE,
 )
 
@@ -198,17 +198,35 @@ SUPPRESS_CHECK_INTERVALS = (1.0, 1.5, 2.5, 5.0)  # Checks at t=1.0s, 2.5s, 5.0s,
 TWITTER_API_UA = "DiscordRepostBot/1.0"
 TWITTER_CACHE_TTL = 60 * 60  # 1 hour (keeps pagination instant)
 TWITTER_CACHE_MAX = 200
-TWITTER_MEDIA_PER_PAGE = 9
+TWITTER_MEDIA_PER_PAGE = 10
 TWITTER_ACCENT_COLOR = 0x1D9BF0        # Outer tweet border (X blue)
 TWITTER_QUOTE_ACCENT_COLOR = 0x536471  # Quoted tweet border (muted slate)
 
-# !m horizontal image stitching settings
+# ==========================================
+# !m HORIZONTAL IMAGE STITCHING
+# ==========================================
 TWITTER_STITCH_MAX_HEIGHT = 2048
 TWITTER_STITCH_MAX_WIDTH = 8192
 TWITTER_STITCH_MAX_IMAGES = 30
 
-# Gemini translation settings (requires GEMINI_API_KEY in .env)
+# ==========================================
+# GEMINI TRANSLATION (requires GEMINI_API_KEY in .env)
+# ==========================================
 GEMINI_DEFAULT_MODEL = "gemini-helium"
 GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite",)
 TRANSLATION_CACHE_TTL = 60 * 60  # 1 hour
 TRANSLATION_CACHE_MAX = 200
+
+# ==========================================
+# GELBOORU SOURCE VALIDATION
+# ==========================================
+# Gelbooru tags indicating the source URL is broken/wrong
+GELBOORU_BAD_SOURCE_TAGS = {
+    "bad_id",
+    "bad_source",
+    "bad_twitter_id",
+    "bad_link",
+    "bad_pixiv_id",
+    "bad_tumblr_id",
+    "bad_nico_id",
+}

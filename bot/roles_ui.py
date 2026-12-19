@@ -227,3 +227,62 @@ class MainRoleMenuView(discord.ui.View):
         )
 
         await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+class CommandsMenuView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="See All Server Commands",
+        style=discord.ButtonStyle.primary,
+        emoji="📜",
+        custom_id="commands_menu:list",
+    )
+    async def list_commands_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ):
+        embed = discord.Embed(
+            title="📜 Server Commands",
+            description="All available `!` commands. You can combine modifiers on the same message!",
+            color=discord.Color.blue(),
+        )
+        embed.add_field(
+            name="🛠️ General & Menus",
+            value=(
+                "`!roles` — Open the role selection menu.\n"
+                "`!commands` — Spawn this commands menu.\n"
+                "`!relay` — *Reply* to a message to relay it to the target thread "
+                "(also works by mentioning the bot with `relay`).\n"
+                "`!1`, `!2`, ... — *Reply* to a multi-link message to repost just that picked link."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="🏷️ Tagging & Testing",
+            value=(
+                "`!t <emojis>` — Ping members with matching emoji roles "
+                "(defaults to girl lovers unless `♂️` is included; respects `[-emoji]` nickname blacklists). "
+                "Check `!roles` → **Info** for the emoji list.\n"
+                "`!test` — Put at the start of a message to run it silently without pinging anyone "
+                "(also includes you in `!t` tests)."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="🔗 Link & Tweet Modifiers",
+            value=(
+                "`!en` — Pre-translate a tweet (and its quote) to English right on the card "
+                "and switch the button to **Original**.\n"
+                "`!m` — Stitch all images in a tweet left → right into one seamless panorama.\n"
+                "`!u` — Leave a link unfixed / keep the default embed."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name="💡 Example",
+            value="`!test !en !m https://x.com/user/status/123456 !t ♂️`",
+            inline=False,
+        )
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
