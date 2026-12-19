@@ -627,6 +627,100 @@ class TwitterFixerMixin:
     # ------------------------------------------
     # GEMINI TRANSLATION
     # ------------------------------------------
+    async def _translate_tweet_deepl(self, tweet: TweetData) -> dict[str, str] | None:
+        """
+        Translates tweet.text (and tweet.quote.text if present) to English via DeepL API
+        in a single batched request. Auto-selects Free (:fx) vs Pro endpoint.
+        Returns {"main": str, "quote": str, "source_lang": str, "model": "DeepL"} or None.
+        """
+        api_key = os.getenv("DEEPL_API_KEY", "").strip()
+        if not api_key or not self.http_session or self.http_session.closed:
+            return None
+
+        main_needs = bool(tweet.text.strip()) and not _is_part_english_or_empty(tweet.text, tweet.lang)
+        quote_needs = (
+            tweet.quote is not None
+            and bool(tweet.quote.text.strip())
+            and not _is_part_english_or_empty(tweet.quote.text, tweet.quote.lang)
+        )
+
+        texts: list[str] = []
+        keys: list[str] = []
+        if main_needs:
+            keys.append("main")
+            texts.append(tweet.text[:4000])
+        if quote_needs and tweet.quote is not None:
+            keys.append("quote")
+            texts.append(tweet.quote.text[:4000])
+
+        if not texts:
+            return {
+                "main": tweet.text or "",
+                "quote": tweet.quote.text if tweet.quote else "",
+                "source_lang": "English",
+                "model": "DeepL",
+            }
+
+        endpoint = (
+            "https://api-free.deepl.com/v2/translate"
+            if api_key.endswith(":fx")
+            else "https://api.deepl.com/v2/translate"
+        )
+        body = {
+            "text": texts,
+            "target_lang": "EN",
+        }
+        headers = {
+            "Authorization": f"DeepL-Auth-Key {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        try:
+            async with self.http_session.post(
+                endpoint,
+                json=body,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                raw_body = await resp.text(errors="ignore")
+                if resp.status < 200 or resp.status >= 300:
+                    print(f"[twitter translate] DeepL HTTP {resp.status} (falling back to Google Translate): {raw_body[:200]}")
+                    return None
+                data = json.loads(raw_body)
+        except Exception as e:
+            print(f"[twitter translate] DeepL error for #{tweet.tweet_id}: {type(e).__name__}: {e}")
+            return None
+
+        translations = data.get("translations") or []
+        if len(translations) != len(keys):
+            print(f"[twitter translate] DeepL unexpected response count for #{tweet.tweet_id}")
+            return None
+
+        out_main = tweet.text or ""
+        out_quote = tweet.quote.text if tweet.quote else ""
+        detected_langs: list[str] = []
+
+        for key, item in zip(keys, translations):
+            if not isinstance(item, dict):
+                return None
+            tr_text = str(item.get("text") or "").strip()
+            if not tr_text:
+                return None
+            if key == "main":
+                out_main = tr_text
+            else:
+                out_quote = tr_text
+            lang_name = _lang_code_to_name(str(item.get("detected_source_language") or ""))
+            if lang_name and lang_name.lower() != "english":
+                detected_langs.append(lang_name)
+
+        return {
+            "main": out_main,
+            "quote": out_quote,
+            "source_lang": detected_langs[0] if detected_langs else "",
+            "model": "DeepL",
+        }
+
     async def _translate_text_generic(self, text: str) -> tuple[str, str] | None:
         """
         Translates arbitrary text to English via non-LLM machine translation endpoints
@@ -727,7 +821,12 @@ class TwitterFixerMixin:
             tasks.append(self._translate_text_generic(tweet.quote.text))
 
         if not tasks:
-            return {"main": tweet.text or "", "quote": tweet.quote.text if tweet.quote else "", "source_lang": "English", "model": "Google Translate"}
+            return {
+                "main": tweet.text or "",
+                "quote": tweet.quote.text if tweet.quote else "",
+                "source_lang": "English",
+                "model": "Google Translate",
+            }
 
         results = await asyncio.gather(*tasks)
         out_main = tweet.text or ""
@@ -754,10 +853,13 @@ class TwitterFixerMixin:
 
     async def translate_tweet(self, tweet: TweetData) -> dict[str, str] | None:
         """
-        Translates tweet.text (and tweet.quote.text if present) to English.
-        - If TRANSLATOR_MODE=google: uses Google Translate directly (zero refusals, no API key).
-        - Otherwise (default): tries Gemini models first, then falls back to Google Translate
-          on any refusal (SAFETY), timeout, 404/429/5xx, missing key, or parse error.
+        Translation fallback pipeline:
+        1) gemini-helium (GEMINI_MODEL)
+        2) gemini-3.5-flash-lite (GEMINI_FALLBACK_MODELS)
+        3) DeepL API (DEEPL_API_KEY ? Free :fx or Pro auto-detected)
+        4) Google Translate (gtx -> clients5, zero key, never refuses)
+
+        Optional TRANSLATOR_MODE override: 'deepl' or 'google' to jump straight to that tier.
         Returns {"main": str, "quote": str, "source_lang": str, "model": str} or None on failure.
         """
         if not _has_translatable_text(tweet):
@@ -770,7 +872,8 @@ class TwitterFixerMixin:
         mode = os.getenv("TRANSLATOR_MODE", "fallback").strip().lower()
         api_key = os.getenv("GEMINI_API_KEY", "").strip()
 
-        if mode != "google" and api_key and self.http_session and not self.http_session.closed:
+        # Tiers 1 & 2: Gemini (helium -> flash-lite)
+        if mode not in ("deepl", "google") and api_key and self.http_session and not self.http_session.closed:
             primary = os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
             models_to_try = list(dict.fromkeys([primary, *GEMINI_FALLBACK_MODELS]))
 
@@ -815,7 +918,7 @@ class TwitterFixerMixin:
                             print(f"[twitter translate] {model} HTTP {resp.status} (trying next fallback): {raw_body[:180]}")
                             continue
                         if resp.status < 200 or resp.status >= 300:
-                            print(f"[twitter translate] {model} HTTP {resp.status} (falling back to generic): {raw_body[:200]}")
+                            print(f"[twitter translate] {model} HTTP {resp.status} (falling back to DeepL): {raw_body[:200]}")
                             break
                         resp_json = json.loads(raw_body)
                 except Exception as e:
@@ -824,7 +927,7 @@ class TwitterFixerMixin:
 
                 candidates = resp_json.get("candidates") or []
                 if not candidates:
-                    print(f"[twitter translate] {model} no candidates for #{tweet.tweet_id} (falling back)")
+                    print(f"[twitter translate] {model} no candidates for #{tweet.tweet_id} (trying next)")
                     continue
 
                 parts = (candidates[0].get("content") or {}).get("parts") or []
@@ -833,7 +936,7 @@ class TwitterFixerMixin:
                 ).strip()
                 if not text_out:
                     reason = candidates[0].get("finishReason", "UNKNOWN")
-                    print(f"[twitter translate] {model} refused/empty for #{tweet.tweet_id} (finishReason={reason}), falling back to generic")
+                    print(f"[twitter translate] {model} refused/empty for #{tweet.tweet_id} (finishReason={reason}), trying next")
                     continue
 
                 text_out = re.sub(r'^```(?:json)?\s*|\s*```$', '', text_out.strip(), flags=re.IGNORECASE)
@@ -857,7 +960,15 @@ class TwitterFixerMixin:
                 self._set_cached_translation(tweet.tweet_id, result)
                 return result
 
-        # Generic machine translator fallback (never refuses, no API key needed)
+        # Tier 3: DeepL API
+        if mode != "google":
+            deepl_result = await self._translate_tweet_deepl(tweet)
+            if deepl_result is not None:
+                print(f"[twitter translate] Used DeepL for #{tweet.tweet_id}")
+                self._set_cached_translation(tweet.tweet_id, deepl_result)
+                return deepl_result
+
+        # Tier 4: Google Translate (last-resort, never refuses, no API key)
         generic_result = await self._translate_tweet_generic(tweet)
         if generic_result is not None:
             print(f"[twitter translate] Used Google Translate for #{tweet.tweet_id}")
