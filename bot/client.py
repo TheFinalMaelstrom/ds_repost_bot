@@ -628,23 +628,11 @@ class MyClient(
                     print(f"Keto reply: could not fetch referenced message: {e}")
                     return
 
-                if any(r.id == BLUR_ROLE_ID for r in ref.role_mentions):
-                    if all_social_links_spoilered(ref.content):
-                        return
-                    try:
-                        await message.delete()
-                        print("Deleted Keto's reply to a blurred message.")
-                    except discord.Forbidden:
-                        print("Missing 'Manage Messages' to delete Keto's reply.")
-                    except discord.HTTPException as e:
-                        print(f"Failed to delete Keto's reply: {e}")
-                    return
-
                 has_unhide_cmd = bool(re.search(r'(?:^|\s)!u(?:\s|$)', ref.content, re.IGNORECASE))
                 link_count = len(extract_links(ref.content))
                 is_raw_tweet = bool(RAW_TWEET_URL_RE.search(ref.content))
 
-                if has_unhide_cmd or link_count >= 2 or is_raw_tweet:
+                if is_raw_tweet or has_unhide_cmd or link_count >= 2:
                     try:
                         await message.delete()
                         if is_raw_tweet:
@@ -661,6 +649,18 @@ class MyClient(
 
                     if link_count >= 2 and not has_unhide_cmd:
                         self._issue_suppression_token(ref, source="relay")
+                    return
+
+                if any(r.id == BLUR_ROLE_ID for r in ref.role_mentions):
+                    if all_social_links_spoilered(ref.content):
+                        return
+                    try:
+                        await message.delete()
+                        print("Deleted Keto's reply to a blurred message.")
+                    except discord.Forbidden:
+                        print("Missing 'Manage Messages' to delete Keto's reply.")
+                    except discord.HTTPException as e:
+                        print(f"Failed to delete Keto's reply: {e}")
                     return
 
                 is_ref_test = bool(re.match(r'^\s*!test(?:\s|$)', ref.content, re.IGNORECASE))

@@ -1024,7 +1024,6 @@ class TwitterFixerMixin:
         view = discord.ui.LayoutView(timeout=None)
         container = discord.ui.Container(
             accent_colour=discord.Colour(TWITTER_ACCENT_COLOR),
-            spoiler=spoiler,
         )
 
         # ---- Outer tweet ----
@@ -1044,13 +1043,13 @@ class TwitterFixerMixin:
                 discord.ui.Thumbnail(
                     media=tweet.author_avatar,
                     description=f"@{tweet.author_handle}",
-                    spoiler=spoiler,
+                    spoiler=False,
                 )
                 if quote is not None
                 else SmallThumbnail(
                     media=tweet.author_avatar,
                     description=f"@{tweet.author_handle}",
-                    spoiler=spoiler,
+                    spoiler=False,
                 )
             )
             container.add_item(
@@ -1155,7 +1154,7 @@ class TwitterFixerMixin:
                         accessory=SmallThumbnail(
                             media=quote.author_avatar,
                             description=f"@{quote.author_handle}",
-                            spoiler=spoiler,
+                            spoiler=False,
                         ),
                     )
                 )
