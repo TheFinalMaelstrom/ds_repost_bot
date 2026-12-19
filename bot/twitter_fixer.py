@@ -70,6 +70,19 @@ class TweetData:
     source: str = ""
 
 
+class SmallThumbnail(discord.ui.Thumbnail):
+    """discord.ui.Thumbnail with Discord's Dec 2026 'size' field (4=Small, 3=Medium, 2=Med Resp, 1=Large, 0=Large Resp)."""
+
+    def __init__(self, *args, size: int = 4, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._size = size
+
+    def to_component_dict(self):
+        payload = super().to_component_dict()
+        payload["size"] = self._size
+        return payload
+
+
 def _upgrade_avatar_url(url: str | None) -> str | None:
     if not url or not url.startswith(("http://", "https://")):
         return None
@@ -981,7 +994,7 @@ class TwitterFixerMixin:
             outer_container.add_item(
                 discord.ui.Section(
                     *header_displays,
-                    accessory=discord.ui.Thumbnail(
+                    accessory=SmallThumbnail(
                         media=tweet.author_avatar,
                         description=f"@{tweet.author_handle}",
                         spoiler=spoiler,
@@ -1088,7 +1101,7 @@ class TwitterFixerMixin:
                 outer_container.add_item(
                     discord.ui.Section(
                         discord.ui.TextDisplay(qt_body),
-                        accessory=discord.ui.Thumbnail(
+                        accessory=SmallThumbnail(
                             media=quote.author_avatar,
                             description=f"@{quote.author_handle}",
                             spoiler=spoiler,
@@ -1146,7 +1159,7 @@ class TwitterFixerMixin:
                 qt_container.add_item(
                     discord.ui.Section(
                         discord.ui.TextDisplay(qt_body_txt),
-                        accessory=discord.ui.Thumbnail(
+                        accessory=SmallThumbnail(
                             media=quote.author_avatar,
                             description=f"@{quote.author_handle}",
                             spoiler=spoiler,
@@ -1489,54 +1502,36 @@ class TwitterFixerMixin:
             footer_line = f"-# • Original text from @{tweet_data.author_handle}"
 
         clean_author = tweet_data.author_name.replace("\n", " ").replace("\r", " ").strip()
-        header_txt = _truncate(
-            f"**{clean_author}** • [@{tweet_data.author_handle}]({tweet_data.url})",
-            300,
-        )
-        body_limit = 1800 if (tweet_data.quote and quote_text) else 3200
-        body_txt = _truncate(main_text, body_limit) if main_text else "*[No text]*"
-
-        view = discord.ui.LayoutView(timeout=None)
-        container = discord.ui.Container(accent_colour=accent_color)
-
-        header_displays = [
-            discord.ui.TextDisplay(f"{header_txt}\n**{title_line}**"),
-            discord.ui.TextDisplay(body_txt),
+        body_limit = 2200 if (tweet_data.quote and quote_text) else 3600
+        desc_parts: list[str] = [
+            _truncate(main_text, body_limit) if main_text else "*[No text]*"
         ]
-        if tweet_data.author_avatar:
-            container.add_item(
-                discord.ui.Section(
-                    *header_displays,
-                    accessory=discord.ui.Thumbnail(
-                        media=tweet_data.author_avatar,
-                        description=f"@{tweet_data.author_handle}",
-                    ),
-                )
-            )
-        else:
-            for d in header_displays:
-                container.add_item(d)
 
         if tweet_data.quote and quote_text:
             clean_qt_author = tweet_data.quote.author_name.replace("\n", " ").replace("\r", " ").strip()
-            container.add_item(
-                discord.ui.Separator(spacing=discord.SeparatorSpacing.small, visible=True)
+            quoted_lines = "\n".join(
+                f"> {line}" if line else ">" for line in _truncate(quote_text, 1200).splitlines()
             )
-            container.add_item(
-                discord.ui.TextDisplay(
-                    _truncate(
-                        f"-# Quoting **{clean_qt_author}** ([@{tweet_data.quote.author_handle}]({tweet_data.quote.url}))",
-                        260,
-                    )
-                )
+            desc_parts.append(
+                f"-# Quoting **{clean_qt_author}** ([@{tweet_data.quote.author_handle}]({tweet_data.quote.url}))\n{quoted_lines}"
             )
-            container.add_item(discord.ui.TextDisplay(_truncate(quote_text, 1200)))
 
-        container.add_item(discord.ui.TextDisplay(_truncate(footer_line, 200)))
-        view.add_item(container)
+        desc_parts.append(_truncate(footer_line, 200))
+
+        embed = discord.Embed(
+            title=title_line,
+            description="\n\n".join(desc_parts),
+            url=tweet_data.url,
+            color=accent_color,
+        )
+        embed.set_author(
+            name=f"{clean_author} (@{tweet_data.author_handle})",
+            url=tweet_data.url,
+            icon_url=tweet_data.author_avatar or discord.utils.MISSING,
+        )
 
         await interaction.followup.send(
-            view=view,
+            embed=embed,
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )
