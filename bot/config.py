@@ -209,5 +209,6 @@ TWITTER_STITCH_MAX_IMAGES = 30
 
 # Gemini translation settings (requires GEMINI_API_KEY in .env)
 GEMINI_DEFAULT_MODEL = "gemini-helium"
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite",)
 TRANSLATION_CACHE_TTL = 60 * 60  # 1 hour
 TRANSLATION_CACHE_MAX = 200

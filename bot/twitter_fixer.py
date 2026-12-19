@@ -18,6 +18,7 @@ from .config import (
     ARCHIVE_PRUNE_GUILD_ID,
     BLUR_ROLE_ID,
     GEMINI_DEFAULT_MODEL,
+    GEMINI_FALLBACK_MODELS,
     RAW_TWEET_URL_RE,
     TRANSLATION_CACHE_MAX,
     TRANSLATION_CACHE_TTL,
@@ -441,12 +442,13 @@ class TwitterFixerMixin:
 
     async def translate_tweet(self, tweet: TweetData) -> dict[str, str] | None:
         """
-        Translates tweet.text (and tweet.quote.text if present) to natural English
-        using Gemini Helium (gemini-helium) with minimal thinking.
-        Returns {"main": str, "quote": str} or None on failure.
+        Translates tweet.text (and tweet.quote.text if present) to natural English.
+        Tries GEMINI_MODEL (default gemini-helium) first, then falls back to
+        GEMINI_FALLBACK_MODELS (gemini-3.5-flash-lite) on 404/429/503 or timeout.
+        Returns {"main": str, "quote": str, "model": str} or None on failure.
         """
         if not _has_translatable_text(tweet):
-            return {"main": "", "quote": ""}
+            return {"main": "", "quote": "", "model": ""}
 
         cached = self._get_cached_translation(tweet.tweet_id)
         if cached is not None:
@@ -458,8 +460,8 @@ class TwitterFixerMixin:
                 print("[twitter translate] GEMINI_API_KEY is not configured in .env")
             return None
 
-        model = os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        primary = os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
+        models_to_try = list(dict.fromkeys([primary, *GEMINI_FALLBACK_MODELS]))
 
         user_payload = {
             "main": tweet.text or "",
@@ -472,7 +474,6 @@ class TwitterFixerMixin:
             "Do not add explanations or commentary. "
             "Respond strictly with a JSON object having keys 'main' and 'quote'."
         )
-
         body = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
             "contents": [{"role": "user", "parts": [{"text": json.dumps(user_payload, ensure_ascii=False)}]}],
@@ -482,58 +483,67 @@ class TwitterFixerMixin:
             },
         }
 
-        try:
-            async with self.http_session.post(
-                endpoint,
-                json=body,
-                headers={
-                    "x-goog-api-key": api_key,
-                    "Content-Type": "application/json",
-                },
-                timeout=aiohttp.ClientTimeout(total=20),
-            ) as resp:
-                raw_body = await resp.text(errors="ignore")
-                if resp.status < 200 or resp.status >= 300:
-                    print(f"[twitter translate] {model} HTTP {resp.status}: {raw_body[:300]}")
+        for model in models_to_try:
+            endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                async with self.http_session.post(
+                    endpoint,
+                    json=body,
+                    headers={
+                        "x-goog-api-key": api_key,
+                        "Content-Type": "application/json",
+                    },
+                    timeout=aiohttp.ClientTimeout(total=12 if model == primary else 15),
+                ) as resp:
+                    raw_body = await resp.text(errors="ignore")
+                    if resp.status in (404, 429, 500, 502, 503, 504):
+                        print(f"[twitter translate] {model} HTTP {resp.status} (trying next fallback): {raw_body[:180]}")
+                        continue
+                    if resp.status < 200 or resp.status >= 300:
+                        print(f"[twitter translate] {model} HTTP {resp.status}: {raw_body[:300]}")
+                        return None
+                    resp_json = json.loads(raw_body)
+            except Exception as e:
+                print(f"[twitter translate] {model} request error for #{tweet.tweet_id}: {type(e).__name__}: {e}")
+                continue
+
+            candidates = resp_json.get("candidates") or []
+            if not candidates:
+                print(f"[twitter translate] {model} no candidates for #{tweet.tweet_id}: {resp_json}")
+                continue
+
+            parts = (candidates[0].get("content") or {}).get("parts") or []
+            text_out = "".join(
+                p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
+            ).strip()
+            if not text_out:
+                reason = candidates[0].get("finishReason", "UNKNOWN")
+                print(f"[twitter translate] {model} empty output for #{tweet.tweet_id} (finishReason={reason})")
+                if reason == "SAFETY":
                     return None
-                resp_json = json.loads(raw_body)
-        except Exception as e:
-            print(f"[twitter translate] {model} request error for #{tweet.tweet_id}: {e}")
-            return None
+                continue
 
-        candidates = resp_json.get("candidates") or []
-        if not candidates:
-            print(f"[twitter translate] No candidates for #{tweet.tweet_id}: {resp_json}")
-            return None
+            text_out = re.sub(r'^```(?:json)?\s*|\s*```$', '', text_out.strip(), flags=re.IGNORECASE)
 
-        parts = (candidates[0].get("content") or {}).get("parts") or []
-        text_out = "".join(
-            p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")
-        ).strip()
-        if not text_out:
-            reason = candidates[0].get("finishReason", "UNKNOWN")
-            print(f"[twitter translate] Empty output for #{tweet.tweet_id} (finishReason={reason})")
-            return None
+            try:
+                parsed = json.loads(text_out)
+                result = {
+                    "main": str(parsed.get("main") if parsed.get("main") is not None else tweet.text),
+                    "quote": str(
+                        parsed.get("quote")
+                        if parsed.get("quote") is not None
+                        else (tweet.quote.text if tweet.quote else "")
+                    ),
+                    "model": model,
+                }
+            except Exception as e:
+                print(f"[twitter translate] {model} JSON parse error for #{tweet.tweet_id}: {e} | raw={text_out[:200]}")
+                continue
 
-        # Strip accidental markdown code fences if present
-        text_out = re.sub(r'^```(?:json)?\s*|\s*```$', '', text_out.strip(), flags=re.IGNORECASE)
+            self._set_cached_translation(tweet.tweet_id, result)
+            return result
 
-        try:
-            parsed = json.loads(text_out)
-            result = {
-                "main": str(parsed.get("main") if parsed.get("main") is not None else tweet.text),
-                "quote": str(
-                    parsed.get("quote")
-                    if parsed.get("quote") is not None
-                    else (tweet.quote.text if tweet.quote else "")
-                ),
-            }
-        except Exception as e:
-            print(f"[twitter translate] Failed to parse JSON for #{tweet.tweet_id}: {e} | raw={text_out[:200]}")
-            return None
-
-        self._set_cached_translation(tweet.tweet_id, result)
-        return result
+        return None
 
     async def fetch_tweet(self, tweet_id: str, use_cache: bool = True) -> TweetData | None:
         """
@@ -1323,7 +1333,8 @@ class TwitterFixerMixin:
             quote_text = translation.get("quote") or ""
             embed_title = "🌐 English Translation"
             embed_color = discord.Colour(TWITTER_ACCENT_COLOR)
-            footer_text = f"Translated with {os.getenv('GEMINI_MODEL', GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL}"
+            used_model = translation.get("model") or os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
+            footer_text = f"Translated with {used_model}"
         else:
             main_text = tweet_data.text or ""
             quote_text = tweet_data.quote.text if tweet_data.quote else ""
