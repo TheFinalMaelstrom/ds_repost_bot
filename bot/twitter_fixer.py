@@ -400,29 +400,34 @@ def _extract_existing_mention_line(message: discord.Message | None) -> str | Non
     return last_match
 
 
-def _extract_current_page(message: discord.Message | None) -> int:
-    """Reads the active page index from a twpginfo button label like '2/3'."""
+def _extract_current_pages(message: discord.Message | None) -> tuple[int, int]:
+    """Reads (outer_page, qt_page) from twpginfo:/twqpginfo: button labels like '2/3'."""
     if message is None or not message.components:
-        return 0
+        return 0, 0
+
+    outer_page = 0
+    qt_page = 0
 
     def _walk(items):
+        nonlocal outer_page, qt_page
         for comp in items:
             if isinstance(comp, discord.Button):
                 cid = comp.custom_id or ""
-                if cid.startswith("twpginfo:") and comp.label and "/" in comp.label:
+                if comp.label and "/" in comp.label:
                     try:
-                        return max(0, int(comp.label.split("/", 1)[0]) - 1)
+                        val = max(0, int(comp.label.split("/", 1)[0]) - 1)
                     except ValueError:
-                        return 0
+                        continue
+                    if cid.startswith("twpginfo:"):
+                        outer_page = val
+                    elif cid.startswith("twqpginfo:"):
+                        qt_page = val
             children = getattr(comp, "children", None)
             if children:
-                found = _walk(children)
-                if found is not None:
-                    return found
-        return None
+                _walk(children)
 
-    res = _walk(message.components)
-    return res if res is not None else 0
+    _walk(message.components)
+    return outer_page, qt_page
 
 
 def _build_reuse_attachment_map(message: discord.Message | None) -> dict[str, str]:
@@ -880,6 +885,7 @@ class TwitterFixerMixin:
         self,
         tweet: TweetData,
         page: int = 0,
+        qt_page: int = 0,
         spoiler: bool = False,
         guild_filesize_limit: int = 10 * 1024 * 1024,
         mentions: list[str] | None = None,
@@ -893,14 +899,27 @@ class TwitterFixerMixin:
     ) -> tuple[discord.ui.LayoutView, list[discord.File], list[str]]:
         """
         Builds a Components V2 LayoutView using the Hybrid Quote Tweet layout,
-        stateless pagination (>9 media), MP4->GIF conversion, optional !m horizontal stitching,
-        and optional !en pre-translation (supports instant 'Translating...' pending state).
+        stateless pagination (>9 media) for BOTH the outer tweet and the quoted tweet,
+        MP4->GIF conversion, optional !m horizontal stitching, and optional !en pre-translation.
         Returns (view, files, overflow_mentions).
         """
         max_total_bytes = max(guild_filesize_limit - 256 * 1024, 1024 * 1024)
         quote = tweet.quote
         separate_qt = quote is not None and _qt_needs_separate_container(quote)
-        qt_media_slice = quote.media[:TWITTER_MEDIA_PER_PAGE] if (separate_qt and quote) else []
+        if separate_qt and quote:
+            qt_total_media = len(quote.media)
+            qt_total_pages = max(
+                1, (qt_total_media + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE
+            )
+            qt_page = max(0, min(qt_page, qt_total_pages - 1))
+            qt_start = qt_page * TWITTER_MEDIA_PER_PAGE
+            qt_media_slice = quote.media[qt_start : qt_start + TWITTER_MEDIA_PER_PAGE]
+        else:
+            qt_total_media = 0
+            qt_total_pages = 1
+            qt_page = 0
+            qt_start = 0
+            qt_media_slice = []
 
         show_translated = pre_translated and translation is not None and not translating_pending
         display_main_text = (translation.get("main") if show_translated else tweet.text) or ""
@@ -944,7 +963,7 @@ class TwitterFixerMixin:
                         spoiler=spoiler,
                     )
 
-        # Build paginated list
+        # Build paginated list (outer tweet)
         if merged_item is not None:
             total_slots = 1 + len(non_image_media)
             total_pages = max(1, (total_slots + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
@@ -990,7 +1009,7 @@ class TwitterFixerMixin:
                 qt_media_slice,
                 max_total_bytes=max(qt_bytes, 256 * 1024),
                 spoiler=spoiler,
-                prefix="qt",
+                prefix=f"qt{qt_page}",
                 reuse_attachments=reuse_attachments,
             )
 
@@ -1038,18 +1057,20 @@ class TwitterFixerMixin:
         if outer_items:
             outer_container.add_item(discord.ui.MediaGallery(*outer_items))
 
+        # Shared state flags (used by BOTH outer and quoted-tweet pagination buttons)
+        spoiler_flag = "1" if spoiler else "0"
+        merge_flag = "1" if merged_count > 0 else "0"
+        en_flag = "1" if (show_translated or translating_pending or already_english) else "0"
+
         # ActionRow: Pagination (if >1 page) + Translating.../Original/Translate button
         action_buttons: list[discord.ui.Button] = []
         if total_pages > 1:
-            spoiler_flag = "1" if spoiler else "0"
-            merge_flag = "1" if merged_count > 0 else "0"
-            en_flag = "1" if (show_translated or translating_pending) else "0"
             action_buttons.extend(
                 [
                     discord.ui.Button(
                         label="◀",
                         style=discord.ButtonStyle.secondary,
-                        custom_id=f"twpg:{tweet.tweet_id}:{page - 1}:{spoiler_flag}:{merge_flag}:{en_flag}",
+                        custom_id=f"twpg:{tweet.tweet_id}:{page - 1}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page}",
                         disabled=(page <= 0),
                     ),
                     discord.ui.Button(
@@ -1061,7 +1082,7 @@ class TwitterFixerMixin:
                     discord.ui.Button(
                         label="▶",
                         style=discord.ButtonStyle.secondary,
-                        custom_id=f"twpg:{tweet.tweet_id}:{page + 1}:{spoiler_flag}:{merge_flag}:{en_flag}",
+                        custom_id=f"twpg:{tweet.tweet_id}:{page + 1}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page}",
                         disabled=(page >= total_pages - 1),
                     ),
                 ]
@@ -1102,9 +1123,10 @@ class TwitterFixerMixin:
 
         # Hybrid Quote Tweet — Inline cases (text-only OR 1 static image)
         if quote is not None and not separate_qt:
-            outer_container.add_item(
-                discord.ui.Separator(spacing=discord.SeparatorSpacing.small, visible=True)
-            )
+            if not tweet.media and not quote.media:
+                outer_container.add_item(
+                    discord.ui.Separator(spacing=discord.SeparatorSpacing.small, visible=True)
+                )
             clean_qt_author = quote.author_name.replace("\n", " ").replace("\r", " ").strip()
             qt_header = _take(
                 f"-# Quoting **{clean_qt_author}** ([@{quote.author_handle}]({quote.url}))",
@@ -1204,13 +1226,39 @@ class TwitterFixerMixin:
             if qt_items:
                 qt_container.add_item(discord.ui.MediaGallery(*qt_items))
 
-            extra_qt_media = len(quote.media) - len(qt_media_slice)
-            if extra_qt_media > 0:
+            if qt_total_pages > 1:
                 qt_container.add_item(
-                    discord.ui.TextDisplay(
-                        _take(f"-# *+{extra_qt_media} more media item(s) — [view post](<{quote.url}>)*", 180)
+                    discord.ui.ActionRow(
+                        discord.ui.Button(
+                            label="◀",
+                            style=discord.ButtonStyle.secondary,
+                            custom_id=f"twqpg:{tweet.tweet_id}:{page}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page - 1}",
+                            disabled=(qt_page <= 0),
+                        ),
+                        discord.ui.Button(
+                            label=f"{qt_page + 1}/{qt_total_pages}",
+                            style=discord.ButtonStyle.secondary,
+                            custom_id=f"twqpginfo:{tweet.tweet_id}",
+                            disabled=True,
+                        ),
+                        discord.ui.Button(
+                            label="▶",
+                            style=discord.ButtonStyle.secondary,
+                            custom_id=f"twqpg:{tweet.tweet_id}:{page}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page + 1}",
+                            disabled=(qt_page >= qt_total_pages - 1),
+                        ),
                     )
                 )
+                qt_end = qt_start + len(qt_items)
+                qt_container.add_item(
+                    discord.ui.TextDisplay(
+                        _take(
+                            f"-# [X](<{quote.url}>) • Media {qt_start + 1}–{qt_end} of {qt_total_media}",
+                            180,
+                        )
+                    )
+                )
+
             if quote.nested_quote_url:
                 qt_container.add_item(
                     discord.ui.TextDisplay(_take(f"-# ↪ [Quoted post](<{quote.nested_quote_url}>)", 180))
@@ -1259,13 +1307,14 @@ class TwitterFixerMixin:
             except (discord.NotFound, discord.HTTPException):
                 return
 
-            current_page = _extract_current_page(fresh_msg)
+            current_page, current_qt_page = _extract_current_pages(fresh_msg)
             existing_mention_line = _extract_existing_mention_line(fresh_msg)
             reuse_attachments = _build_reuse_attachment_map(fresh_msg)
 
             new_view, _, _ = await self.build_tweet_layout_view(
                 tweet=tweet_data,
                 page=current_page,
+                qt_page=current_qt_page,
                 spoiler=spoiler,
                 guild_filesize_limit=guild_limit,
                 existing_mention_line=existing_mention_line,
@@ -1420,10 +1469,10 @@ class TwitterFixerMixin:
         self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
 
     async def handle_twitter_page_interaction(self, interaction: discord.Interaction):
-        """Stateless handler for twpg:<tweet_id>:<page>:<spoiler>:<merge>:<en> buttons."""
+        """Stateless handler for twpg:/twqpg:<tweet_id>:<page>:<spoiler>:<merge>:<en>:<qt_page> buttons."""
         custom_id = (interaction.data or {}).get("custom_id", "")
         parts = custom_id.split(":")
-        if len(parts) not in (4, 5, 6):
+        if len(parts) not in (4, 5, 6, 7):
             return
 
         _, tweet_id, page_str, spoiler_flag = parts[:4]
@@ -1431,6 +1480,7 @@ class TwitterFixerMixin:
         pre_translated = parts[5] == "1" if len(parts) >= 6 else False
         try:
             page = int(page_str)
+            qt_page = int(parts[6]) if len(parts) >= 7 else 0
         except ValueError:
             return
         spoiler = spoiler_flag == "1"
@@ -1447,10 +1497,21 @@ class TwitterFixerMixin:
 
         msg_id = interaction.message.id if interaction.message else 0
         is_pending = msg_id in self._pending_translation_msg_ids
-        already_english = pre_translated and _has_translatable_text(tweet_data) and _is_tweet_fully_english(tweet_data)
+        already_english = (
+            pre_translated
+            and _has_translatable_text(tweet_data)
+            and _is_tweet_fully_english(tweet_data)
+        )
         translation: dict[str, str] | None = None
-        if pre_translated and not is_pending and not already_english and _has_translatable_text(tweet_data):
-            translation = self._get_cached_translation(tweet_id) or await self.translate_tweet(tweet_data)
+        if (
+            pre_translated
+            and not is_pending
+            and not already_english
+            and _has_translatable_text(tweet_data)
+        ):
+            translation = self._get_cached_translation(tweet_id) or await self.translate_tweet(
+                tweet_data
+            )
 
         guild_limit = getattr(interaction.guild, "filesize_limit", 10 * 1024 * 1024)
         existing_mention_line = _extract_existing_mention_line(interaction.message)
@@ -1458,6 +1519,7 @@ class TwitterFixerMixin:
         view, files, _ = await self.build_tweet_layout_view(
             tweet=tweet_data,
             page=page,
+            qt_page=qt_page,
             spoiler=spoiler,
             guild_filesize_limit=guild_limit,
             existing_mention_line=existing_mention_line,
@@ -1474,7 +1536,9 @@ class TwitterFixerMixin:
                 attachments=files,
             )
         except discord.HTTPException as e:
-            print(f"[twitter page] Failed to update message for #{tweet_id}: HTTP {e.status}: {e}")
+            print(
+                f"[twitter page] Failed to update message for #{tweet_id}: HTTP {e.status}: {e}"
+            )
             await interaction.followup.send(
                 f"❌ Failed to switch page: HTTP {e.status}",
                 ephemeral=True,

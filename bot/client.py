@@ -141,7 +141,7 @@ class MyClient(
     async def on_interaction(self, interaction: discord.Interaction):
         if interaction.type == discord.InteractionType.component:
             custom_id = (interaction.data or {}).get("custom_id", "")
-            if custom_id.startswith("twpg:"):
+            if custom_id.startswith(("twpg:", "twqpg:")):
                 await self.handle_twitter_page_interaction(interaction)
             elif custom_id.startswith("twtr:"):
                 await self.handle_twitter_translate_interaction(interaction)
