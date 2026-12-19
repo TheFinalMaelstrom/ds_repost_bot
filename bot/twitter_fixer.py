@@ -11,16 +11,21 @@ import time
 import aiohttp
 import discord
 from discord import Message
+from PIL import Image, ImageOps
 
 from .config import (
     ARCHIVE_PRUNE_GUILD_ID,
     BLUR_ROLE_ID,
+    RAW_TWEET_URL_RE,
     TWITTER_ACCENT_COLOR,
     TWITTER_API_UA,
     TWITTER_CACHE_MAX,
     TWITTER_CACHE_TTL,
     TWITTER_MEDIA_PER_PAGE,
     TWITTER_QUOTE_ACCENT_COLOR,
+    TWITTER_STITCH_MAX_HEIGHT,
+    TWITTER_STITCH_MAX_IMAGES,
+    TWITTER_STITCH_MAX_WIDTH,
 )
 from .utils import (
     _is_link_spoilered,
@@ -266,6 +271,104 @@ async def _run_ffmpeg_gif(
     return os.path.exists(output_path) and os.path.getsize(output_path) > 0
 
 
+def _stitch_images_sync(
+    raw_images: list[bytes],
+    max_bytes: int,
+    max_height: int = TWITTER_STITCH_MAX_HEIGHT,
+    max_total_width: int = TWITTER_STITCH_MAX_WIDTH,
+) -> bytes | None:
+    """
+    Stitches multiple images horizontally (left -> right) with matching heights
+    and zero gap, encoding as JPEG sized to fit within max_bytes.
+    """
+    opened: list[Image.Image] = []
+    canvas: Image.Image | None = None
+    try:
+        for raw in raw_images:
+            im = Image.open(io.BytesIO(raw))
+            im = ImageOps.exif_transpose(im)
+
+            # Flatten transparency onto white; normalize other modes (CMYK/P/L) to RGB
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[3])
+                rgba.close()
+                im.close()
+                im = bg
+            elif im.mode != "RGB":
+                converted = im.convert("RGB")
+                im.close()
+                im = converted
+
+            # Cap oversized source images immediately to keep RAM bounded
+            if im.height > max_height:
+                new_w = max(1, round(im.width * max_height / im.height))
+                resized = im.resize((new_w, max_height), Image.Resampling.LANCZOS)
+                im.close()
+                im = resized
+
+            opened.append(im)
+
+        if len(opened) < 2:
+            return None
+
+        target_h = min(min(im.height for im in opened), max_height)
+        widths = [max(1, round(im.width * target_h / im.height)) for im in opened]
+        total_w = sum(widths)
+
+        # Keep total panorama width within a sane viewing/rendering cap
+        if total_w > max_total_width:
+            scale = max_total_width / total_w
+            target_h = max(1, int(target_h * scale))
+            widths = [max(1, round(im.width * target_h / im.height)) for im in opened]
+            total_w = sum(widths)
+
+        canvas = Image.new("RGB", (total_w, target_h), (255, 255, 255))
+        x = 0
+        for im, w in zip(opened, widths):
+            if im.size != (w, target_h):
+                tile = im.resize((w, target_h), Image.Resampling.LANCZOS)
+                canvas.paste(tile, (x, 0))
+                tile.close()
+            else:
+                canvas.paste(im, (x, 0))
+            x += w
+
+        # Encode as JPEG, stepping down quality (and size if needed) to fit max_bytes
+        for scale_step in (1.0, 0.75, 0.56, 0.42):
+            if scale_step == 1.0:
+                work = canvas
+            else:
+                new_size = (
+                    max(1, int(canvas.width * scale_step)),
+                    max(1, int(canvas.height * scale_step)),
+                )
+                work = canvas.resize(new_size, Image.Resampling.LANCZOS)
+
+            try:
+                qualities = (92, 85, 75, 62) if scale_step == 1.0 else (82, 70)
+                for q in qualities:
+                    buf = io.BytesIO()
+                    work.save(buf, format="JPEG", quality=q, optimize=True)
+                    data = buf.getvalue()
+                    if len(data) <= max_bytes:
+                        return data
+            finally:
+                if work is not canvas:
+                    work.close()
+
+        return None
+    except Exception as e:
+        print(f"[twitter merge] Stitch error: {e}")
+        return None
+    finally:
+        for im in opened:
+            im.close()
+        if canvas is not None:
+            canvas.close()
+
+
 def _extract_existing_mention_line(message: discord.Message | None) -> str | None:
     """Extracts the trailing '-# ||<@...||` TextDisplay line from an existing Components V2 message."""
     if message is None or not message.components:
@@ -434,6 +537,60 @@ class TwitterFixerMixin:
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
+    async def _stitch_tweet_images(
+        self,
+        images: list[TweetMedia],
+        max_bytes: int,
+        spoiler: bool = False,
+    ) -> tuple[discord.File, int] | None:
+        """
+        Downloads all image URLs concurrently and stitches them left -> right.
+        Returns (discord.File, byte_size) or None to fall back to normal gallery.
+        """
+        if (
+            len(images) < 2
+            or len(images) > TWITTER_STITCH_MAX_IMAGES
+            or not self.http_session
+            or self.http_session.closed
+        ):
+            return None
+
+        max_download_bytes = 20 * 1024 * 1024
+
+        async def _download(url: str) -> bytes | None:
+            try:
+                async with self.http_session.get(
+                    url,
+                    headers={"User-Agent": TWITTER_API_UA},
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    if resp.status < 200 or resp.status >= 300:
+                        print(f"[twitter merge] HTTP {resp.status} for {url}")
+                        return None
+                    content_len = resp.headers.get("Content-Length")
+                    if content_len and content_len.isdigit() and int(content_len) > max_download_bytes:
+                        return None
+                    data = await resp.read()
+                    return data if len(data) <= max_download_bytes else None
+            except Exception as e:
+                print(f"[twitter merge] Download error for {url}: {e}")
+                return None
+
+        results = await asyncio.gather(*(_download(m.url) for m in images))
+        if any(r is None for r in results):
+            print("[twitter merge] One or more images failed to download; falling back to normal gallery")
+            return None
+
+        raw_images = [r for r in results if r is not None]
+        stitched_bytes = await asyncio.to_thread(
+            _stitch_images_sync, raw_images, max_bytes
+        )
+        if not stitched_bytes:
+            return None
+
+        file = discord.File(io.BytesIO(stitched_bytes), filename="merged.jpg", spoiler=spoiler)
+        return file, len(stitched_bytes)
+
     async def _resolve_media_items(
         self,
         media_slice: list[TweetMedia],
@@ -498,43 +655,93 @@ class TwitterFixerMixin:
         guild_filesize_limit: int = 10 * 1024 * 1024,
         mentions: list[str] | None = None,
         existing_mention_line: str | None = None,
+        merge_images: bool = False,
     ) -> tuple[discord.ui.LayoutView, list[discord.File], list[str]]:
         """
         Builds a Components V2 LayoutView using the Hybrid Quote Tweet layout,
-        stateless pagination (>10 media), and MP4->GIF conversion.
+        stateless pagination (>9 media), MP4->GIF conversion, and optional !m horizontal stitching.
         Returns (view, files, overflow_mentions).
         """
-        total_media = len(tweet.media)
-        total_pages = max(1, (total_media + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
-        page = max(0, min(page, total_pages - 1))
-
-        start = page * TWITTER_MEDIA_PER_PAGE
-        page_media = tweet.media[start : start + TWITTER_MEDIA_PER_PAGE]
-
+        max_total_bytes = max(guild_filesize_limit - 256 * 1024, 1024 * 1024)
         quote = tweet.quote
         separate_qt = quote is not None and _qt_needs_separate_container(quote)
         qt_media_slice = quote.media[:TWITTER_MEDIA_PER_PAGE] if (separate_qt and quote) else []
 
-        # Reserve budget across outer + QT GIF conversions in the same message
-        total_gif_slots = sum(1 for m in page_media if m.kind == "gif") + sum(
-            1 for m in qt_media_slice if m.kind == "gif"
-        )
-        max_total_bytes = max(guild_filesize_limit - 256 * 1024, 1024 * 1024)
+        # !m horizontal image merge (stitches ALL images left -> right; keeps videos/GIFs after)
+        merged_item: discord.MediaGalleryItem | None = None
+        merged_files: list[discord.File] = []
+        merged_count = 0
+        remaining_bytes = max_total_bytes
+
+        image_media = [m for m in tweet.media if m.kind == "image"]
+        non_image_media = [m for m in tweet.media if m.kind != "image"]
+
+        if merge_images and len(image_media) >= 2:
+            has_any_gif = any(m.kind == "gif" for m in non_image_media) or any(
+                m.kind == "gif" for m in qt_media_slice
+            )
+            stitch_budget = int(max_total_bytes * 0.7) if has_any_gif else max_total_bytes
+            stitch_result = await self._stitch_tweet_images(
+                image_media, max_bytes=max(stitch_budget, 256 * 1024), spoiler=spoiler
+            )
+            if stitch_result is not None:
+                merged_file, merged_size = stitch_result
+                merged_files.append(merged_file)
+                merged_count = len(image_media)
+                remaining_bytes = max(max_total_bytes - merged_size, 256 * 1024)
+                merged_item = discord.MediaGalleryItem(
+                    media=f"attachment://{merged_file.filename}",
+                    description=f"Merged {merged_count} images",
+                    spoiler=spoiler,
+                )
+
+        # Build paginated list (when merged, slot 0 is the stitched panorama followed by any videos/GIFs)
+        if merged_item is not None:
+            total_slots = 1 + len(non_image_media)
+            total_pages = max(1, (total_slots + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
+            page = max(0, min(page, total_pages - 1))
+            start = page * TWITTER_MEDIA_PER_PAGE
+            end = start + TWITTER_MEDIA_PER_PAGE
+            include_merged_on_page = start == 0
+            page_media = non_image_media[max(0, start - 1) : max(0, end - 1)]
+        else:
+            total_slots = len(tweet.media)
+            total_pages = max(1, (total_slots + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
+            page = max(0, min(page, total_pages - 1))
+            start = page * TWITTER_MEDIA_PER_PAGE
+            include_merged_on_page = False
+            page_media = tweet.media[start : start + TWITTER_MEDIA_PER_PAGE]
+
+        # Reserve remaining upload budget across outer + QT GIF conversions
+        outer_gif_count = sum(1 for m in page_media if m.kind == "gif")
+        qt_gif_count = sum(1 for m in qt_media_slice if m.kind == "gif")
+        total_gif_slots = outer_gif_count + qt_gif_count
+
         outer_bytes = (
-            int(max_total_bytes * (sum(1 for m in page_media if m.kind == "gif") / total_gif_slots))
+            int(remaining_bytes * (outer_gif_count / total_gif_slots))
             if total_gif_slots > 0
-            else max_total_bytes
+            else remaining_bytes
         )
-        qt_bytes = max_total_bytes - outer_bytes if total_gif_slots > 0 else max_total_bytes
+        qt_bytes = remaining_bytes - outer_bytes if total_gif_slots > 0 else remaining_bytes
 
         outer_items, outer_files = await self._resolve_media_items(
-            page_media, max_total_bytes=max(outer_bytes, 256 * 1024), spoiler=spoiler, prefix=f"tw{page}"
+            page_media,
+            max_total_bytes=max(outer_bytes, 256 * 1024),
+            spoiler=spoiler,
+            prefix=f"tw{page}",
         )
+        if include_merged_on_page and merged_item is not None:
+            outer_items = [merged_item, *outer_items]
+            outer_files = [*merged_files, *outer_files]
+
         qt_items: list[discord.MediaGalleryItem] = []
         qt_files: list[discord.File] = []
         if separate_qt and qt_media_slice:
             qt_items, qt_files = await self._resolve_media_items(
-                qt_media_slice, max_total_bytes=max(qt_bytes, 256 * 1024), spoiler=spoiler, prefix="qt"
+                qt_media_slice,
+                max_total_bytes=max(qt_bytes, 256 * 1024),
+                spoiler=spoiler,
+                prefix="qt",
             )
 
         all_files = outer_files + qt_files
@@ -578,17 +785,18 @@ class TwitterFixerMixin:
             for d in header_displays:
                 outer_container.add_item(d)
 
-        # Outer MediaGallery (up to 10 items per page)
+        # Outer MediaGallery
         if outer_items:
             outer_container.add_item(discord.ui.MediaGallery(*outer_items))
 
-        # Stateless Pagination ActionRow if >10 media items
+        # Stateless Pagination ActionRow if >1 page
         if total_pages > 1:
-            flag = "1" if spoiler else "0"
+            spoiler_flag = "1" if spoiler else "0"
+            merge_flag = "1" if merged_count > 0 else "0"
             prev_btn = discord.ui.Button(
                 label="◀",
                 style=discord.ButtonStyle.secondary,
-                custom_id=f"twpg:{tweet.tweet_id}:{page - 1}:{flag}",
+                custom_id=f"twpg:{tweet.tweet_id}:{page - 1}:{spoiler_flag}:{merge_flag}",
                 disabled=(page <= 0),
             )
             info_btn = discord.ui.Button(
@@ -600,7 +808,7 @@ class TwitterFixerMixin:
             next_btn = discord.ui.Button(
                 label="▶",
                 style=discord.ButtonStyle.secondary,
-                custom_id=f"twpg:{tweet.tweet_id}:{page + 1}:{flag}",
+                custom_id=f"twpg:{tweet.tweet_id}:{page + 1}:{spoiler_flag}:{merge_flag}",
                 disabled=(page >= total_pages - 1),
             )
             outer_container.add_item(discord.ui.ActionRow(prev_btn, info_btn, next_btn))
@@ -619,7 +827,6 @@ class TwitterFixerMixin:
             qt_body_raw = quote.text or "*[No text]*"
             qt_body = _take(qt_body_raw, 900)
 
-            # Case 2: 1 static image -> compact side thumbnail (X-style QT card)
             if len(quote.media) == 1 and quote.media[0].kind == "image":
                 qt_img = quote.media[0]
                 outer_container.add_item(
@@ -632,7 +839,6 @@ class TwitterFixerMixin:
                         ),
                     )
                 )
-            # Case 1: text-only -> quoted author's PFP thumbnail
             elif quote.author_avatar:
                 outer_container.add_item(
                     discord.ui.Section(
@@ -658,9 +864,11 @@ class TwitterFixerMixin:
 
         # Compact footer line
         footer_parts: list[str] = [f"[X](<{tweet.url}>)"]
-        if total_media > TWITTER_MEDIA_PER_PAGE:
-            end = start + len(page_media)
-            footer_parts.append(f"Media {start + 1}–{end} of {total_media}")
+        if merged_count > 0:
+            footer_parts.append(f"Merged {merged_count} images")
+        if total_pages > 1:
+            end_slot = start + len(outer_items)
+            footer_parts.append(f"Media {start + 1}–{end_slot} of {total_slots}")
         if tweet.date_epoch:
             footer_parts.append(f"<t:{tweet.date_epoch}:R>")
         footer_txt = _take("-# " + " • ".join(footer_parts), 200)
@@ -741,7 +949,7 @@ class TwitterFixerMixin:
         """
         Replaces Keto for single raw twitter.com / x.com / cunnyx.com status links:
         - Fetches JSON via vxtwitter -> fxtwitter fallback
-        - Renders Components V2 card (Hybrid QT + pagination + MP4->GIF)
+        - Renders Components V2 card (Hybrid QT + pagination + MP4->GIF + optional !m stitching)
         - Falls back to KV archive if deleted/unavailable, or fixvx.com on HTTP send error
         """
         link_matches = extract_link_matches(message.content)
@@ -758,6 +966,7 @@ class TwitterFixerMixin:
         tweet_id = m.group(2)
         has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
         spoiler = has_blur_role or _is_link_spoilered(message.content, url_match)
+        merge_mode = bool(re.search(r'(?:^|\s)!m(?:\s|$)', message.content, re.IGNORECASE))
 
         allowed = (
             discord.AllowedMentions.none()
@@ -785,6 +994,7 @@ class TwitterFixerMixin:
                     spoiler=spoiler,
                     guild_filesize_limit=guild_limit,
                     mentions=mentions,
+                    merge_images=merge_mode,
                 )
 
                 try:
@@ -850,18 +1060,19 @@ class TwitterFixerMixin:
         self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
 
     async def handle_twitter_page_interaction(self, interaction: discord.Interaction):
-        """Stateless handler for twpg:<tweet_id>:<page>:<spoiler_flag> buttons."""
+        """Stateless handler for twpg:<tweet_id>:<page>:<spoiler_flag>[:<merge_flag>] buttons."""
         custom_id = (interaction.data or {}).get("custom_id", "")
         parts = custom_id.split(":")
-        if len(parts) != 4:
+        if len(parts) not in (4, 5):
             return
 
-        _, tweet_id, page_str, flag = parts
+        _, tweet_id, page_str, spoiler_flag = parts[:4]
+        merge_images = parts[4] == "1" if len(parts) == 5 else False
         try:
             page = int(page_str)
         except ValueError:
             return
-        spoiler = flag == "1"
+        spoiler = spoiler_flag == "1"
 
         await interaction.response.defer()
 
@@ -882,6 +1093,7 @@ class TwitterFixerMixin:
             spoiler=spoiler,
             guild_filesize_limit=guild_limit,
             existing_mention_line=existing_mention_line,
+            merge_images=merge_images,
         )
 
         try:

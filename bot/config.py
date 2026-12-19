@@ -201,3 +201,8 @@ TWITTER_CACHE_MAX = 200
 TWITTER_MEDIA_PER_PAGE = 9
 TWITTER_ACCENT_COLOR = 0x1D9BF0        # Outer tweet border (X blue)
 TWITTER_QUOTE_ACCENT_COLOR = 0x536471  # Quoted tweet border (muted slate)
+
+# !m horizontal image stitching settings
+TWITTER_STITCH_MAX_HEIGHT = 2048
+TWITTER_STITCH_MAX_WIDTH = 8192
+TWITTER_STITCH_MAX_IMAGES = 30
