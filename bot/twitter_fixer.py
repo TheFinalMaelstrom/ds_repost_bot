@@ -1469,39 +1469,74 @@ class TwitterFixerMixin:
 
             main_text = translation.get("main") or ""
             quote_text = translation.get("quote") or ""
-            embed_title = "🌐 English Translation"
-            embed_color = discord.Colour(TWITTER_ACCENT_COLOR)
             source_lang = (translation.get("source_lang") or "").strip()
-            used_model = translation.get("model") or os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip() or GEMINI_DEFAULT_MODEL
+            used_model = (
+                translation.get("model")
+                or os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip()
+                or GEMINI_DEFAULT_MODEL
+            )
+            title_line = "English Translation"
+            accent_color = discord.Colour(TWITTER_ACCENT_COLOR)
             if source_lang and source_lang.lower() != "english":
-                footer_text = f"Translated from {source_lang} with {used_model}"
+                footer_line = f"-# • Translated from {source_lang} with {used_model}"
             else:
-                footer_text = f"Translated with {used_model}"
+                footer_line = f"-# • Translated with {used_model}"
         else:
             main_text = tweet_data.text or ""
             quote_text = tweet_data.quote.text if tweet_data.quote else ""
-            embed_title = "📝 Original Text"
-            embed_color = discord.Colour(TWITTER_QUOTE_ACCENT_COLOR)
-            footer_text = f"Original text from @{tweet_data.author_handle}"
+            title_line = "Original Text"
+            accent_color = discord.Colour(TWITTER_QUOTE_ACCENT_COLOR)
+            footer_line = f"-# • Original text from @{tweet_data.author_handle}"
 
-        embed = discord.Embed(
-            title=embed_title,
-            description=_truncate(main_text, 4000) if main_text else "*[No text]*",
-            url=tweet_data.url,
-            color=embed_color,
+        clean_author = tweet_data.author_name.replace("\n", " ").replace("\r", " ").strip()
+        header_txt = _truncate(
+            f"**{clean_author}** • [@{tweet_data.author_handle}]({tweet_data.url})",
+            300,
         )
-        embed.set_author(
-            name=f"{tweet_data.author_name} (@{tweet_data.author_handle})",
-            url=tweet_data.url,
-            icon_url=tweet_data.author_avatar or discord.utils.MISSING,
-        )
+        body_limit = 1800 if (tweet_data.quote and quote_text) else 3200
+        body_txt = _truncate(main_text, body_limit) if main_text else "*[No text]*"
+
+        view = discord.ui.LayoutView(timeout=None)
+        container = discord.ui.Container(accent_colour=accent_color)
+
+        header_displays = [
+            discord.ui.TextDisplay(f"{header_txt}\n**{title_line}**"),
+            discord.ui.TextDisplay(body_txt),
+        ]
+        if tweet_data.author_avatar:
+            container.add_item(
+                discord.ui.Section(
+                    *header_displays,
+                    accessory=discord.ui.Thumbnail(
+                        media=tweet_data.author_avatar,
+                        description=f"@{tweet_data.author_handle}",
+                    ),
+                )
+            )
+        else:
+            for d in header_displays:
+                container.add_item(d)
 
         if tweet_data.quote and quote_text:
-            embed.add_field(
-                name=f"Quoting {tweet_data.quote.author_name} (@{tweet_data.quote.author_handle})",
-                value=_truncate(quote_text, 1024),
-                inline=False,
+            clean_qt_author = tweet_data.quote.author_name.replace("\n", " ").replace("\r", " ").strip()
+            container.add_item(
+                discord.ui.Separator(spacing=discord.SeparatorSpacing.small, visible=True)
             )
+            container.add_item(
+                discord.ui.TextDisplay(
+                    _truncate(
+                        f"-# Quoting **{clean_qt_author}** ([@{tweet_data.quote.author_handle}]({tweet_data.quote.url}))",
+                        260,
+                    )
+                )
+            )
+            container.add_item(discord.ui.TextDisplay(_truncate(quote_text, 1200)))
 
-        embed.set_footer(text=footer_text)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        container.add_item(discord.ui.TextDisplay(_truncate(footer_line, 200)))
+        view.add_item(container)
+
+        await interaction.followup.send(
+            view=view,
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
