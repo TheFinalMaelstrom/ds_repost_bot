@@ -1490,7 +1490,7 @@ class TwitterFixerMixin:
             container.add_item(
                 discord.ui.ActionRow(
                     discord.ui.Button(
-                        label="?",
+                        label="\u25c0",
                         style=discord.ButtonStyle.secondary,
                         custom_id=f"twpg:{tweet.tweet_id}:{page - 1}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page}",
                         disabled=(page <= 0),
@@ -1502,7 +1502,7 @@ class TwitterFixerMixin:
                         disabled=True,
                     ),
                     discord.ui.Button(
-                        label="?",
+                        label="\u25b6",
                         style=discord.ButtonStyle.secondary,
                         custom_id=f"twpg:{tweet.tweet_id}:{page + 1}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page}",
                         disabled=(page >= total_pages - 1),
@@ -1515,7 +1515,7 @@ class TwitterFixerMixin:
             if translating_pending:
                 translate_btn = discord.ui.Button(
                     label="Translating...",
-                    emoji="?",
+                    emoji="\u23f3",
                     style=discord.ButtonStyle.secondary,
                     custom_id=f"twtrpending:{tweet.tweet_id}",
                     disabled=True,
@@ -1523,14 +1523,14 @@ class TwitterFixerMixin:
             elif show_translated:
                 translate_btn = discord.ui.Button(
                     label="Original",
-                    emoji="??",
+                    emoji="\U0001f4dd",
                     style=discord.ButtonStyle.secondary,
                     custom_id=f"twtr:{tweet.tweet_id}:orig",
                 )
             else:
                 translate_btn = discord.ui.Button(
                     label="Translate",
-                    emoji="??",
+                    emoji="\U0001f310",
                     style=discord.ButtonStyle.secondary,
                     custom_id=f"twtr:{tweet.tweet_id}:en",
                 )
@@ -1630,7 +1630,7 @@ class TwitterFixerMixin:
             footer_parts.append(f"Media {start + 1}–{end_slot} of {total_slots}")
         if tweet.date_epoch:
             footer_parts.append(f"<t:{tweet.date_epoch}:R>")
-        footer_txt = _take("-# " + " ? ".join(footer_parts), 200)
+        footer_txt = _take("-# " + " \u2022 ".join(footer_parts), 200)
         if footer_txt and translate_btn is not None:
             container.add_item(
                 discord.ui.Section(
