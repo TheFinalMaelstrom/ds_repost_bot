@@ -1429,9 +1429,7 @@ class TwitterFixerMixin:
             return clipped
 
         view = discord.ui.LayoutView(timeout=None)
-        container = discord.ui.Container(
-            accent_colour=discord.Colour(TWITTER_ACCENT_COLOR),
-        )
+        container = discord.ui.Container()
 
         # ---- Outer tweet ----
         clean_author = tweet.author_name.replace("\n", " ").replace("\r", " ").strip()
@@ -1542,23 +1540,22 @@ class TwitterFixerMixin:
 
         # ---- Quoted tweet (unified inside the same container, separator only if both are text-only) ----
         if quote is not None:
-            if not tweet.media and not quote.media:
-                container.add_item(
-                    discord.ui.Separator(spacing=discord.SeparatorSpacing.small, visible=True)
-                )
-
             clean_qt_author = quote.author_name.replace("\n", " ").replace("\r", " ").strip()
-            qt_header = _take(
-                f"-# Quoting **{clean_qt_author}** ([@{quote.author_handle}]({quote.url}))",
-                260,
+            qt_header_line = (
+                f"> [Quoting](<{quote.url}>) **{clean_qt_author}** "
+                f"([@{quote.author_handle}](https://x.com/{quote.author_handle}))"
             )
             qt_body_raw = display_quote_text if quote.media else (display_quote_text or "*[No text]*")
-            qt_body = _take(qt_body_raw, 900) if qt_body_raw else ""
+            if qt_body_raw:
+                quoted_lines = "\n".join(
+                    f"> {line}" if line.strip() else "> \u200b"
+                    for line in qt_body_raw.splitlines()
+                )
+                qt_combined = _take(f"{qt_header_line}\n{quoted_lines}", 1150)
+            else:
+                qt_combined = _take(qt_header_line, 260)
 
-            qt_displays: list[discord.ui.TextDisplay] = [discord.ui.TextDisplay(qt_header)]
-            if qt_body:
-                qt_displays.append(discord.ui.TextDisplay(qt_body))
-
+            qt_displays: list[discord.ui.TextDisplay] = [discord.ui.TextDisplay(qt_combined)]
             if quote.author_avatar:
                 container.add_item(
                     discord.ui.Section(
