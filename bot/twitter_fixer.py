@@ -1921,7 +1921,10 @@ class TwitterFixerMixin:
             )
 
     async def handle_twitter_translate_interaction(self, interaction: discord.Interaction):
-        """Stateless handler for twtr:<tweet_id>:en (Translate) and twtr:<tweet_id>:orig (Original)."""
+        """
+        Stateless handler for twtr:<tweet_id>:en (Translate) and twtr:<tweet_id>:orig (Original).
+        Waits up to 2.0s before calling defer() so fast responses keep the '...' button animation.
+        """
         custom_id = (interaction.data or {}).get("custom_id", "")
         parts = custom_id.split(":")
         if len(parts) != 3:
@@ -1931,91 +1934,95 @@ class TwitterFixerMixin:
         if mode not in ("en", "orig"):
             return
 
-        await interaction.response.defer(ephemeral=True)
+        async def _prepare() -> tuple[str | None, discord.Embed | None]:
+            try:
+                tweet_data = await self.fetch_tweet(tweet_id)
+                if tweet_data is None:
+                    return "\u274c Could not load this tweet (it may have been deleted).", None
 
-        tweet_data = await self.fetch_tweet(tweet_id)
-        if tweet_data is None:
-            await interaction.followup.send(
-                "❌ Could not load this tweet (it may have been deleted).",
-                ephemeral=True,
-            )
-            return
+                if not _has_translatable_text(tweet_data):
+                    return "\u2139\ufe0f This post has no text to show.", None
 
-        if not _has_translatable_text(tweet_data):
-            await interaction.followup.send(
-                "ℹ️ This post has no text to show.",
-                ephemeral=True,
-            )
-            return
+                if mode == "en":
+                    if _is_tweet_fully_english(tweet_data):
+                        return "\u2139\ufe0f This tweet is already in English.", None
 
-        if mode == "en":
-            if _is_tweet_fully_english(tweet_data):
-                await interaction.followup.send(
-                    "ℹ️ This tweet is already in English.",
-                    ephemeral=True,
+                    translation = await self.translate_tweet(tweet_data)
+                    if translation is None:
+                        return "\u274c Failed to translate this post right now. Try again later.", None
+
+                    main_text = translation.get("main") or ""
+                    quote_text = translation.get("quote") or ""
+                    source_lang = (translation.get("source_lang") or "").strip()
+                    used_model = (
+                        translation.get("model")
+                        or os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip()
+                        or GEMINI_DEFAULT_MODEL
+                    )
+                    title_line = "English Translation"
+                    accent_color = discord.Colour(TWITTER_ACCENT_COLOR)
+                    if source_lang and source_lang.lower() != "english":
+                        footer_line = f"-# \u2022 Translated from {source_lang} with {used_model}"
+                    else:
+                        footer_line = f"-# \u2022 Translated with {used_model}"
+                else:
+                    main_text = tweet_data.text or ""
+                    quote_text = tweet_data.quote.text if tweet_data.quote else ""
+                    title_line = "Original Text"
+                    accent_color = discord.Colour(TWITTER_QUOTE_ACCENT_COLOR)
+                    footer_line = f"-# \u2022 Original text from @{tweet_data.author_handle}"
+
+                clean_author = tweet_data.author_name.replace("\n", " ").replace("\r", " ").strip()
+                body_limit = 2200 if (tweet_data.quote and quote_text) else 3600
+                desc_parts: list[str] = [
+                    _truncate(main_text, body_limit) if main_text else "*[No text]*"
+                ]
+
+                if tweet_data.quote and quote_text:
+                    clean_qt_author = tweet_data.quote.author_name.replace("\n", " ").replace("\r", " ").strip()
+                    quoted_lines = "\n".join(
+                        f"> {line}" if line.strip() else "> \u200b"
+                        for line in _truncate(quote_text, 1200).splitlines()
+                    )
+                    desc_parts.append(
+                        f"-# Quoting **{clean_qt_author}** ([@{tweet_data.quote.author_handle}]({tweet_data.quote.url}))\n{quoted_lines}"
+                    )
+
+                desc_parts.append(_truncate(footer_line, 200))
+
+                embed = discord.Embed(
+                    title=title_line,
+                    description="\n\n".join(desc_parts),
+                    url=tweet_data.url,
+                    color=accent_color,
                 )
-                return
-
-            translation = await self.translate_tweet(tweet_data)
-            if translation is None:
-                await interaction.followup.send(
-                    "❌ Failed to translate this post right now. Check `GEMINI_API_KEY` or try again later.",
-                    ephemeral=True,
+                embed.set_author(
+                    name=f"{clean_author} (@{tweet_data.author_handle})",
+                    url=tweet_data.url,
+                    icon_url=tweet_data.author_avatar or discord.utils.MISSING,
                 )
-                return
+                return None, embed
+            except Exception as e:
+                print(f"[twitter translate] Interaction error for #{tweet_id}: {type(e).__name__}: {e}")
+                return "\u274c An error occurred while processing this request.", None
 
-            main_text = translation.get("main") or ""
-            quote_text = translation.get("quote") or ""
-            source_lang = (translation.get("source_lang") or "").strip()
-            used_model = (
-                translation.get("model")
-                or os.getenv("GEMINI_MODEL", GEMINI_DEFAULT_MODEL).strip()
-                or GEMINI_DEFAULT_MODEL
-            )
-            title_line = "English Translation"
-            accent_color = discord.Colour(TWITTER_ACCENT_COLOR)
-            if source_lang and source_lang.lower() != "english":
-                footer_line = f"-# • Translated from {source_lang} with {used_model}"
-            else:
-                footer_line = f"-# • Translated with {used_model}"
+        work_task = asyncio.create_task(_prepare())
+        deferred = False
+        try:
+            text_msg, embed = await asyncio.wait_for(asyncio.shield(work_task), timeout=2.0)
+        except asyncio.TimeoutError:
+            deferred = True
+            await interaction.response.defer(ephemeral=True)
+            text_msg, embed = await work_task
+
+        send_kwargs: dict = {"ephemeral": True}
+        if embed is not None:
+            send_kwargs["embed"] = embed
+            send_kwargs["allowed_mentions"] = discord.AllowedMentions.none()
         else:
-            main_text = tweet_data.text or ""
-            quote_text = tweet_data.quote.text if tweet_data.quote else ""
-            title_line = "Original Text"
-            accent_color = discord.Colour(TWITTER_QUOTE_ACCENT_COLOR)
-            footer_line = f"-# • Original text from @{tweet_data.author_handle}"
+            send_kwargs["content"] = text_msg
 
-        clean_author = tweet_data.author_name.replace("\n", " ").replace("\r", " ").strip()
-        body_limit = 2200 if (tweet_data.quote and quote_text) else 3600
-        desc_parts: list[str] = [
-            _truncate(main_text, body_limit) if main_text else "*[No text]*"
-        ]
-
-        if tweet_data.quote and quote_text:
-            clean_qt_author = tweet_data.quote.author_name.replace("\n", " ").replace("\r", " ").strip()
-            quoted_lines = "\n".join(
-                f"> {line}" if line.strip() else "> \u200b" for line in _truncate(quote_text, 1200).splitlines()
-            )
-            desc_parts.append(
-                f"-# Quoting **{clean_qt_author}** ([@{tweet_data.quote.author_handle}]({tweet_data.quote.url}))\n{quoted_lines}"
-            )
-
-        desc_parts.append(_truncate(footer_line, 200))
-
-        embed = discord.Embed(
-            title=title_line,
-            description="\n\n".join(desc_parts),
-            url=tweet_data.url,
-            color=accent_color,
-        )
-        embed.set_author(
-            name=f"{clean_author} (@{tweet_data.author_handle})",
-            url=tweet_data.url,
-            icon_url=tweet_data.author_avatar or discord.utils.MISSING,
-        )
-
-        await interaction.followup.send(
-            embed=embed,
-            ephemeral=True,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        if deferred:
+            await interaction.followup.send(**send_kwargs)
+        else:
+            await interaction.response.send_message(**send_kwargs)
