@@ -1441,7 +1441,12 @@ class TwitterFixerMixin:
         )
         header_displays: list[discord.ui.TextDisplay] = [discord.ui.TextDisplay(header_txt)]
         if display_main_text:
-            body_txt = _take(display_main_text, 1800)
+            main_for_card = (
+                "\n".join(f"### {line}" if line.strip() else "" for line in display_main_text.splitlines())
+                if quote is not None
+                else display_main_text
+            )
+            body_txt = _take(main_for_card, 1800)
             if body_txt:
                 header_displays.append(discord.ui.TextDisplay(body_txt))
 
