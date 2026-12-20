@@ -99,6 +99,12 @@ def _clean_text(text: str | None) -> str:
     return html_lib.unescape(text).strip()
 
 
+def _strip_trailing_tco(text: str, has_attachment: bool) -> str:
+    if not text or not has_attachment:
+        return text
+    return re.sub(r'(?:\s*https?://t\.co/[A-Za-z0-9]+\s*)+$', '', text).strip()
+
+
 def _truncate(text: str, limit: int) -> str:
     if limit <= 0:
         return ""
@@ -176,7 +182,7 @@ def _parse_vxtwitter(data: dict, fallback_id: str) -> TweetData | None:
         author_name=name,
         author_handle=handle,
         author_avatar=avatar,
-        text=_clean_text(data.get("text")),
+        text=_strip_trailing_tco(_clean_text(data.get("text")), bool(media_items or quote is not None or nested_quote_url)),
         media=media_items,
         quote=quote,
         nested_quote_url=nested_quote_url,
@@ -241,7 +247,7 @@ def _parse_fxtwitter_v2(data: dict, fallback_id: str) -> TweetData | None:
         author_name=name,
         author_handle=handle,
         author_avatar=avatar,
-        text=_clean_text(status.get("text")),
+        text=_strip_trailing_tco(_clean_text(status.get("text")), bool(media_items or quote is not None)),
         media=media_items,
         quote=quote,
         possibly_sensitive=bool(status.get("possibly_sensitive")),
@@ -1480,12 +1486,11 @@ class TwitterFixerMixin:
         merge_flag = "1" if merged_count > 0 else "0"
         en_flag = "1" if (show_translated or translating_pending or already_english) else "0"
 
-        action_buttons: list[discord.ui.Button] = []
         if total_pages > 1:
-            action_buttons.extend(
-                [
+            container.add_item(
+                discord.ui.ActionRow(
                     discord.ui.Button(
-                        label="◀",
+                        label="?",
                         style=discord.ButtonStyle.secondary,
                         custom_id=f"twpg:{tweet.tweet_id}:{page - 1}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page}",
                         disabled=(page <= 0),
@@ -1497,46 +1502,38 @@ class TwitterFixerMixin:
                         disabled=True,
                     ),
                     discord.ui.Button(
-                        label="▶",
+                        label="?",
                         style=discord.ButtonStyle.secondary,
                         custom_id=f"twpg:{tweet.tweet_id}:{page + 1}:{spoiler_flag}:{merge_flag}:{en_flag}:{qt_page}",
                         disabled=(page >= total_pages - 1),
                     ),
-                ]
+                )
             )
 
+        translate_btn: discord.ui.Button | None = None
         if _has_translatable_text(tweet) and not already_english:
             if translating_pending:
-                action_buttons.append(
-                    discord.ui.Button(
-                        label="Translating...",
-                        emoji="⏳",
-                        style=discord.ButtonStyle.secondary,
-                        custom_id=f"twtrpending:{tweet.tweet_id}",
-                        disabled=True,
-                    )
+                translate_btn = discord.ui.Button(
+                    label="Translating...",
+                    emoji="?",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id=f"twtrpending:{tweet.tweet_id}",
+                    disabled=True,
                 )
             elif show_translated:
-                action_buttons.append(
-                    discord.ui.Button(
-                        label="Original",
-                        emoji="📝",
-                        style=discord.ButtonStyle.secondary,
-                        custom_id=f"twtr:{tweet.tweet_id}:orig",
-                    )
+                translate_btn = discord.ui.Button(
+                    label="Original",
+                    emoji="??",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id=f"twtr:{tweet.tweet_id}:orig",
                 )
             else:
-                action_buttons.append(
-                    discord.ui.Button(
-                        label="Translate",
-                        emoji="🌐",
-                        style=discord.ButtonStyle.secondary,
-                        custom_id=f"twtr:{tweet.tweet_id}:en",
-                    )
+                translate_btn = discord.ui.Button(
+                    label="Translate",
+                    emoji="??",
+                    style=discord.ButtonStyle.secondary,
+                    custom_id=f"twtr:{tweet.tweet_id}:en",
                 )
-
-        if action_buttons:
-            container.add_item(discord.ui.ActionRow(*action_buttons))
 
         # ---- Quoted tweet (unified inside the same container, separator only if both are text-only) ----
         if quote is not None:
@@ -1633,9 +1630,18 @@ class TwitterFixerMixin:
             footer_parts.append(f"Media {start + 1}–{end_slot} of {total_slots}")
         if tweet.date_epoch:
             footer_parts.append(f"<t:{tweet.date_epoch}:R>")
-        footer_txt = _take("-# " + " • ".join(footer_parts), 200)
-        if footer_txt:
+        footer_txt = _take("-# " + " ? ".join(footer_parts), 200)
+        if footer_txt and translate_btn is not None:
+            container.add_item(
+                discord.ui.Section(
+                    discord.ui.TextDisplay(footer_txt),
+                    accessory=translate_btn,
+                )
+            )
+        elif footer_txt:
             container.add_item(discord.ui.TextDisplay(footer_txt))
+        elif translate_btn is not None:
+            container.add_item(discord.ui.ActionRow(translate_btn))
 
         view.add_item(container)
 
