@@ -113,7 +113,7 @@ TWEET_URL_RE = re.compile(
 
 # Matches raw Twitter/X/cunnyx status URLs that our bot fixes directly (replaces Keto)
 RAW_TWEET_URL_RE = re.compile(
-    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com)/((?:i/web|[^/\s<>|]+))/status/(\d+)[^\s<>|)]*',
+    r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com|fixvx\.com)/((?:i/web|[^/\s<>|]+))/status/(\d+)[^\s<>|)]*',
     re.IGNORECASE,
 )
 
