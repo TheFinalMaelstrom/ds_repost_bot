@@ -354,15 +354,15 @@ class MyClient(
             await message.reply(f"An error occurred while relaying: {e}", silent=is_test)
 
     async def handle_batch_pick_reply(self, message: Message, is_test: bool = False):
-        """Handles replies like '!1 that's so hot!' by directly replying with the picked link."""
+        """Handles replies like '!1' or '!1 !3' to either the OG batch message or the bot's batch reply."""
         if not message.reference or not message.reference.message_id:
             return
 
-        pick_match = re.search(r'(?:^|\s)!([1-9]\d*)\b', message.content)
-        if not pick_match:
+        raw_picks = re.findall(r'(?<!\S)!([1-9]\d*)\b', message.content)
+        if not raw_picks:
             return
 
-        index = int(pick_match.group(1))
+        indices = list(dict.fromkeys(int(n) for n in raw_picks))
 
         try:
             replied_msg = await message.channel.fetch_message(message.reference.message_id)
@@ -373,31 +373,40 @@ class MyClient(
         if not link_matches:
             return
 
-        if index > len(link_matches):
+        if any(idx > len(link_matches) for idx in indices):
             await message.reply(
-                f"❌ Only **{len(link_matches)}** link(s) found in that message.",
+                f"\u274c Only **{len(link_matches)}** link(s) found in that message.",
                 delete_after=5,
                 mention_author=False,
                 silent=is_test,
             )
             return
 
-        picked_url, picked_match = link_matches[index - 1]
-        fixed_link = await self.fix_any_link(picked_url)
-        is_blurred = (
-            any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions)
-            or _is_link_spoilered(replied_msg.content, picked_match)
-        )
-        display_link = format_masked_link(index, fixed_link, spoiler=is_blurred)
+        picked = [(idx, *link_matches[idx - 1]) for idx in indices]
+        has_gelbooru = any(extract_gelbooru_post_id(url) for _, url, _ in picked)
 
-        sent_msg = await message.reply(
-            content=f"-# {display_link}",
-            allowed_mentions=discord.AllowedMentions.none(),
-            mention_author=False,
-            silent=is_test,
-        )
-        self._schedule_tnktok_check(sent_msg)
-        self._schedule_dead_tweet_check(sent_msg, is_test=is_test)
+        if has_gelbooru:
+            async with message.channel.typing():
+                fixed_links = await asyncio.gather(*(self.fix_any_link(url) for _, url, _ in picked))
+        else:
+            fixed_links = await asyncio.gather(*(self.fix_any_link(url) for _, url, _ in picked))
+
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions)
+        display_links: list[str] = []
+        for (idx, _, url_match), fixed_link in zip(picked, fixed_links):
+            is_blurred = has_blur_role or _is_link_spoilered(replied_msg.content, url_match)
+            display_links.append(format_masked_link(idx, fixed_link, spoiler=is_blurred))
+
+        chunks = build_batch_reply_chunks(display_links, [], sep=" ", line_prefix="-# ")
+        for chunk in chunks:
+            sent_msg = await message.reply(
+                content=chunk,
+                allowed_mentions=discord.AllowedMentions.none(),
+                mention_author=False,
+                silent=is_test,
+            )
+            self._schedule_tnktok_check(sent_msg)
+            self._schedule_dead_tweet_check(sent_msg, is_test=is_test)
 
     async def handle_batch_links_message(self, message: Message, is_test: bool = False):
         """
