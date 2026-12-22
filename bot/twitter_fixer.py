@@ -462,13 +462,31 @@ def _extract_current_pages(message: discord.Message | None) -> tuple[int, int]:
 
 def _build_reuse_attachment_map(message: discord.Message | None) -> dict[str, str]:
     """Maps base filename (without SPOILER_ prefix) -> actual Discord attachment filename."""
-    if message is None or not message.attachments:
+    if message is None:
         return {}
     mapping: dict[str, str] = {}
-    for att in message.attachments:
+    for att in (message.attachments or []):
         base = att.filename.removeprefix("SPOILER_")
         mapping[base] = att.filename
+
+    def _walk(items):
+        for comp in items:
+            if isinstance(comp, discord.MediaGallery):
+                for item in comp.items:
+                    url = getattr(getattr(item, "media", None), "url", "") or ""
+                    if "/attachments/" in url or url.startswith("attachment://"):
+                        fname = url.split("?", 1)[0].rsplit("/", 1)[-1]
+                        if fname:
+                            base = fname.removeprefix("SPOILER_")
+                            mapping.setdefault(base, fname)
+            children = getattr(comp, "children", None)
+            if children:
+                _walk(children)
+
+    if message.components:
+        _walk(message.components)
     return mapping
+
 
 
 def _has_translatable_text(tweet: TweetData) -> bool:
@@ -1181,7 +1199,7 @@ class TwitterFixerMixin:
                     return discord.File(io.BytesIO(f.read()), filename=filename, spoiler=spoiler)
 
             # Pass 2: only runs when Pass 1 succeeded cleanly but exceeded max_bytes
-            status = await _run_ffmpeg_gif(in_path, out_path, fps=10, max_width=320, max_colors=96, timeout=10.0)
+            status = await _run_ffmpeg_gif(in_path, out_path, fps=8, max_width=260, max_colors=64, timeout=10.0)
             if status == "ok" and os.path.getsize(out_path) <= max_bytes:
                 with open(out_path, "rb") as f:
                     return discord.File(io.BytesIO(f.read()), filename=filename, spoiler=spoiler)
@@ -1801,9 +1819,13 @@ class TwitterFixerMixin:
         merge_mode: bool,
         pre_translated: bool,
     ):
-        """Converts GIFs strictly one at a time, editing each finished GIF into the message."""
+        """
+        Converts GIFs strictly one at a time, accumulating converted GIF bytes so every
+        previously converted GIF stays an autoplaying GIF as each new one finishes.
+        """
         max_total_bytes = max(guild_limit - 256 * 1024, 1024 * 1024)
         lock = _GIF_EDIT_LOCKS.setdefault(msg_id, asyncio.Lock())
+        uploaded_bytes: dict[str, bytes] = {}
         try:
             for job_idx, (prefix, media_idx, mp4_url) in enumerate(jobs):
                 if _GIF_ROLL_GEN.get(msg_id) != gen:
@@ -1818,15 +1840,21 @@ class TwitterFixerMixin:
                 if (cur_page, cur_qt_page) != (page, qt_page):
                     return
 
-                existing_map = _build_reuse_attachment_map(check_msg)
                 base_name = f"{prefix}_{media_idx}.gif"
-                if base_name in existing_map:
+                if base_name in uploaded_bytes:
                     continue
 
-                if len(check_msg.attachments) >= 10:
+                other_atts = [
+                    att
+                    for att in (check_msg.attachments or [])
+                    if att.filename.removeprefix("SPOILER_") not in uploaded_bytes
+                ]
+                if len(other_atts) + len(uploaded_bytes) >= 10:
                     return
 
-                used_bytes = sum(att.size for att in check_msg.attachments)
+                used_bytes = sum(len(b) for b in uploaded_bytes.values()) + sum(
+                    att.size for att in other_atts
+                )
                 remaining_bytes = max_total_bytes - used_bytes
                 remaining_jobs = max(1, len(jobs) - job_idx)
                 if remaining_bytes < 128 * 1024:
@@ -1844,6 +1872,11 @@ class TwitterFixerMixin:
                 if gif_file is None:
                     continue
 
+                # Read bytes once so we can keep re-attaching this GIF on later edits
+                gif_file.fp.seek(0)
+                raw_gif_bytes = gif_file.fp.read()
+                uploaded_bytes[base_name] = raw_gif_bytes
+
                 if _GIF_ROLL_GEN.get(msg_id) != gen:
                     return
 
@@ -1857,11 +1890,20 @@ class TwitterFixerMixin:
                     if (cur_page, cur_qt_page) != (page, qt_page) or _GIF_ROLL_GEN.get(msg_id) != gen:
                         return
 
-                    if len(fresh_msg.attachments) >= 10:
+                    other_atts = [
+                        att
+                        for att in (fresh_msg.attachments or [])
+                        if att.filename.removeprefix("SPOILER_") not in uploaded_bytes
+                    ]
+                    if len(other_atts) + len(uploaded_bytes) > 10:
                         return
 
                     reuse_map = _build_reuse_attachment_map(fresh_msg)
-                    reuse_map[base_name] = gif_file.filename
+                    files_to_send: list[discord.File] = []
+                    for g_name, g_bytes in uploaded_bytes.items():
+                        gf = discord.File(io.BytesIO(g_bytes), filename=g_name, spoiler=spoiler)
+                        reuse_map[g_name] = gf.filename
+                        files_to_send.append(gf)
 
                     is_pending = msg_id in self._pending_translation_msg_ids
                     already_en = pre_translated and _has_translatable_text(tweet_data) and _is_tweet_fully_english(tweet_data)
@@ -1889,22 +1931,24 @@ class TwitterFixerMixin:
                     try:
                         await fresh_msg.edit(
                             view=new_view,
-                            attachments=[*fresh_msg.attachments, gif_file],
+                            attachments=[*other_atts, *files_to_send],
                             allowed_mentions=discord.AllowedMentions.none(),
                         )
                     except discord.HTTPException as e:
                         print(f"[twitter gif] Edit failed for msg {msg_id} ({base_name}): HTTP {e.status}: {e}")
+                        uploaded_bytes.pop(base_name, None)
                         continue
 
-                # Gentle breather between edits to stay clear of Discord rate limits and keep CPU cool
                 if job_idx + 1 < len(jobs):
                     await asyncio.sleep(1.0)
         except Exception as e:
             print(f"[twitter gif] Slow-roll error on msg {msg_id}: {type(e).__name__}: {e}")
         finally:
+            uploaded_bytes.clear()
             if _GIF_ROLL_GEN.get(msg_id) == gen:
                 _GIF_ROLL_GEN.pop(msg_id, None)
                 _GIF_EDIT_LOCKS.pop(msg_id, None)
+
 
     async def _finish_pre_translation(
         self,
