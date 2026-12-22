@@ -1673,10 +1673,14 @@ class TwitterFixerMixin:
             footer_parts.append("Already in English")
         elif show_translated:
             source_lang = (translation.get("source_lang") or "").strip() if translation else ""
+            used_model = (translation.get("model") or "").strip() if translation else ""
             if source_lang and source_lang.lower() != "english":
-                footer_parts.append(f"Translated from {source_lang}")
+                label = f"Translated from {source_lang}"
             else:
-                footer_parts.append("Translated")
+                label = "Translated"
+            if used_model:
+                label += f" with {used_model}"
+            footer_parts.append(label)
         if merged_count > 0:
             footer_parts.append(f"Merged {merged_count} images")
         if total_pages > 1:
