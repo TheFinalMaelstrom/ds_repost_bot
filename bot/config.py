@@ -202,7 +202,7 @@ SUPPRESS_CHECK_INTERVALS = (1.0, 1.5, 2.5, 5.0)  # Checks at t=1.0s, 2.5s, 5.0s,
 TWITTER_API_UA = "DiscordRepostBot/1.0"
 TWITTER_CACHE_TTL = 60 * 60  # 1 hour (keeps pagination instant)
 TWITTER_CACHE_MAX = 200
-TWITTER_MEDIA_PER_PAGE = 10
+TWITTER_MEDIA_PER_PAGE = 9
 TWITTER_ACCENT_COLOR = 0x1D9BF0        # Outer tweet border (X blue)
 TWITTER_QUOTE_ACCENT_COLOR = 0x536471  # Quoted tweet border (muted slate)
 

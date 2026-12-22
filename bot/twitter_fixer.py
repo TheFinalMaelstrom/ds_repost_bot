@@ -471,7 +471,7 @@ def _build_reuse_attachment_map(message: discord.Message | None) -> dict[str, st
 
     def _walk(items):
         for comp in items:
-            if isinstance(comp, discord.MediaGallery):
+            if getattr(comp, "type", None) == discord.ComponentType.media_gallery:
                 for item in comp.items:
                     url = getattr(getattr(item, "media", None), "url", "") or ""
                     if "/attachments/" in url or url.startswith("attachment://"):
