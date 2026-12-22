@@ -257,16 +257,25 @@ def _parse_fxtwitter_v2(data: dict, fallback_id: str) -> TweetData | None:
     )
 
 
+_FFMPEG_SEM = asyncio.Semaphore(1)
+_GIF_ROLL_GEN: dict[int, int] = {}
+_GIF_EDIT_LOCKS: dict[int, asyncio.Lock] = {}
+
+
 async def _run_ffmpeg_gif(
     input_path: str,
     output_path: str,
     fps: int,
     max_width: int,
     max_colors: int,
-    timeout: float = 20.0,
-) -> bool:
+    timeout: float = 10.0,
+) -> str:
+    """
+    Runs single-threaded ffmpeg MP4->GIF conversion.
+    Returns 'ok', 'timeout', or 'error' so callers never retry after timeout/OOM (-9).
+    """
     vf = (
-        f"fps={fps},scale='min({max_width},iw)':-1:flags=lanczos,"
+        f"fps={fps},scale='min({max_width},iw)':-1:flags=bilinear,"
         f"split[s0][s1];[s0]palettegen=max_colors={max_colors}:stats_mode=diff[p];"
         f"[s1][p]paletteuse=dither=bayer:bayer_scale=5"
     )
@@ -276,8 +285,16 @@ async def _run_ffmpeg_gif(
         "-hide_banner",
         "-loglevel",
         "error",
+        "-threads",
+        "1",
+        "-filter_threads",
+        "1",
+        "-filter_complex_threads",
+        "1",
         "-i",
         input_path,
+        "-t",
+        "15",
         "-vf",
         vf,
         "-loop",
@@ -291,15 +308,16 @@ async def _run_ffmpeg_gif(
     except asyncio.TimeoutError:
         proc.kill()
         await proc.wait()
-        print("[twitter gif] ffmpeg timed out")
-        return False
+        print("[twitter gif] ffmpeg timed out (falling back to MP4)")
+        return "timeout"
 
     if proc.returncode != 0:
         err = stderr.decode(errors="ignore").strip()[:200]
         print(f"[twitter gif] ffmpeg failed ({proc.returncode}): {err}")
-        return False
-    return os.path.exists(output_path) and os.path.getsize(output_path) > 0
-
+        return "error"
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        return "ok"
+    return "error"
 
 def _stitch_images_sync(
     raw_images: list[bytes],
@@ -1109,59 +1127,73 @@ class TwitterFixerMixin:
         max_bytes: int,
         filename: str,
         spoiler: bool = False,
+        acquire_timeout: float = 60.0,
     ) -> discord.File | None:
         """
-        Downloads an X silent GIF MP4 and converts it to a real looping .gif via ffmpeg.
-        Returns None (triggering .mp4 fallback) if ffmpeg is missing, fails, or exceeds max_bytes.
+        Downloads an X silent GIF MP4 and converts it to a real looping .gif via single-threaded ffmpeg.
+        Returns None (triggering .mp4 fallback) if busy, missing ffmpeg, timed out, OOM, or too large.
         """
         if not shutil.which("ffmpeg") or not self.http_session or self.http_session.closed:
             return None
 
-        max_download_bytes = 25 * 1024 * 1024
+        acquired = False
         try:
-            async with self.http_session.get(
-                mp4_url,
-                headers={"User-Agent": TWITTER_API_UA},
-                timeout=aiohttp.ClientTimeout(total=15),
-            ) as resp:
-                if resp.status < 200 or resp.status >= 300:
-                    return None
-                content_len = resp.headers.get("Content-Length")
-                if content_len and content_len.isdigit() and int(content_len) > max_download_bytes:
-                    return None
-                mp4_bytes = await resp.read()
-                if len(mp4_bytes) > max_download_bytes:
-                    return None
-        except Exception as e:
-            print(f"[twitter gif] MP4 download error: {e}")
+            await asyncio.wait_for(_FFMPEG_SEM.acquire(), timeout=acquire_timeout)
+            acquired = True
+        except asyncio.TimeoutError:
+            print("[twitter gif] ffmpeg busy; falling back to MP4 immediately")
             return None
 
-        tmp_dir = tempfile.mkdtemp(prefix="twgif_")
+        tmp_dir: str | None = None
         try:
+            max_download_bytes = 10 * 1024 * 1024
+            try:
+                async with self.http_session.get(
+                    mp4_url,
+                    headers={"User-Agent": TWITTER_API_UA},
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status < 200 or resp.status >= 300:
+                        return None
+                    content_len = resp.headers.get("Content-Length")
+                    if content_len and content_len.isdigit() and int(content_len) > max_download_bytes:
+                        return None
+                    mp4_bytes = await resp.read()
+                    if len(mp4_bytes) > max_download_bytes:
+                        return None
+            except Exception as e:
+                print(f"[twitter gif] MP4 download error: {type(e).__name__}: {e}")
+                return None
+
+            tmp_dir = tempfile.mkdtemp(prefix="twgif_")
             in_path = os.path.join(tmp_dir, "input.mp4")
             out_path = os.path.join(tmp_dir, "output.gif")
             with open(in_path, "wb") as f:
                 f.write(mp4_bytes)
 
-            # Pass 1: crisp 480px @ 15fps
-            ok = await _run_ffmpeg_gif(in_path, out_path, fps=15, max_width=480, max_colors=256)
-            if ok and os.path.getsize(out_path) <= max_bytes:
+            # Pass 1: fast 400px @ 12fps
+            status = await _run_ffmpeg_gif(in_path, out_path, fps=12, max_width=400, max_colors=128, timeout=10.0)
+            if status != "ok":
+                # Never retry on timeout or OOM (-9)
+                return None
+            if os.path.getsize(out_path) <= max_bytes:
                 with open(out_path, "rb") as f:
                     return discord.File(io.BytesIO(f.read()), filename=filename, spoiler=spoiler)
 
-            # Pass 2: smaller 320px @ 12fps if Pass 1 exceeded upload limit
-            ok = await _run_ffmpeg_gif(in_path, out_path, fps=12, max_width=320, max_colors=128)
-            if ok and os.path.getsize(out_path) <= max_bytes:
+            # Pass 2: only runs when Pass 1 succeeded cleanly but exceeded max_bytes
+            status = await _run_ffmpeg_gif(in_path, out_path, fps=10, max_width=320, max_colors=96, timeout=10.0)
+            if status == "ok" and os.path.getsize(out_path) <= max_bytes:
                 with open(out_path, "rb") as f:
                     return discord.File(io.BytesIO(f.read()), filename=filename, spoiler=spoiler)
 
-            if ok:
-                print(
-                    f"[twitter gif] Converted GIF too large ({os.path.getsize(out_path)} > {max_bytes}), falling back to MP4"
-                )
+            if status == "ok":
+                print(f"[twitter gif] Converted GIF too large ({os.path.getsize(out_path)} > {max_bytes}), falling back to MP4")
             return None
         finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            if acquired:
+                _FFMPEG_SEM.release()
 
     async def _stitch_tweet_images(
         self,
@@ -1222,6 +1254,7 @@ class TwitterFixerMixin:
         spoiler: bool,
         prefix: str = "tw",
         reuse_attachments: dict[str, str] | None = None,
+        skip_gif_convert: bool = False,
     ) -> tuple[list[discord.MediaGalleryItem], list[discord.File]]:
         """
         Resolves a list of TweetMedia into MediaGalleryItems + optional uploaded GIF Files.
@@ -1242,7 +1275,7 @@ class TwitterFixerMixin:
         per_gif_budget = max_total_bytes // max(len(indices_to_convert), 1)
         gif_results: dict[int, discord.File] = {}
 
-        if reuse_attachments is None and indices_to_convert:
+        if reuse_attachments is None and indices_to_convert and not skip_gif_convert:
             tasks = [
                 self._convert_mp4_to_gif_file(
                     media_slice[i].url,
@@ -1395,6 +1428,7 @@ class TwitterFixerMixin:
         outer_gif_count = sum(1 for m in page_media if m.kind == "gif")
         qt_gif_count = sum(1 for m in qt_media_slice if m.kind == "gif")
         total_gif_slots = outer_gif_count + qt_gif_count
+        skip_gif_convert = True
 
         outer_bytes = (
             int(remaining_bytes * (outer_gif_count / total_gif_slots))
@@ -1409,6 +1443,7 @@ class TwitterFixerMixin:
             spoiler=spoiler,
             prefix=f"tw{page}",
             reuse_attachments=reuse_attachments,
+            skip_gif_convert=skip_gif_convert,
         )
         if include_merged_on_page and merged_item is not None:
             outer_items = [merged_item, *outer_items]
@@ -1423,6 +1458,7 @@ class TwitterFixerMixin:
                 spoiler=spoiler,
                 prefix=f"qt{qt_page}",
                 reuse_attachments=reuse_attachments,
+                skip_gif_convert=skip_gif_convert,
             )
 
         all_files = outer_files + qt_files
@@ -1672,6 +1708,204 @@ class TwitterFixerMixin:
     # ------------------------------------------
     # BACKGROUND !en TRANSLATION EDIT
     # ------------------------------------------
+    def _collect_page_gif_jobs(
+        self,
+        tweet: TweetData,
+        page: int,
+        qt_page: int,
+        merge_images: bool,
+    ) -> list[tuple[str, int, str]]:
+        """
+        Returns [(prefix, index_in_slice, mp4_url), ...] for every GIF currently visible
+        on (page, qt_page), matching the exact filenames _resolve_media_items expects.
+        """
+        image_media = [m for m in tweet.media if m.kind == "image"]
+        non_image_media = [m for m in tweet.media if m.kind != "image"]
+
+        if merge_images and len(image_media) >= 2:
+            total_slots = 1 + len(non_image_media)
+            total_pages = max(1, (total_slots + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
+            page = max(0, min(page, total_pages - 1))
+            start = page * TWITTER_MEDIA_PER_PAGE
+            end = start + TWITTER_MEDIA_PER_PAGE
+            page_media = non_image_media[max(0, start - 1) : max(0, end - 1)]
+        else:
+            total_slots = len(tweet.media)
+            total_pages = max(1, (total_slots + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
+            page = max(0, min(page, total_pages - 1))
+            start = page * TWITTER_MEDIA_PER_PAGE
+            page_media = tweet.media[start : start + TWITTER_MEDIA_PER_PAGE]
+
+        jobs: list[tuple[str, int, str]] = []
+        for i, m in enumerate(page_media):
+            if m.kind == "gif":
+                jobs.append((f"tw{page}", i, m.url))
+
+        quote = tweet.quote
+        if quote is not None and quote.media:
+            qt_total_pages = max(1, (len(quote.media) + TWITTER_MEDIA_PER_PAGE - 1) // TWITTER_MEDIA_PER_PAGE)
+            qt_page = max(0, min(qt_page, qt_total_pages - 1))
+            qt_start = qt_page * TWITTER_MEDIA_PER_PAGE
+            qt_slice = quote.media[qt_start : qt_start + TWITTER_MEDIA_PER_PAGE]
+            for i, m in enumerate(qt_slice):
+                if m.kind == "gif":
+                    jobs.append((f"qt{qt_page}", i, m.url))
+
+        return jobs
+
+    def _schedule_progressive_gifs(
+        self,
+        channel: discord.abc.Messageable,
+        msg_id: int,
+        tweet_data: TweetData,
+        page: int,
+        qt_page: int,
+        spoiler: bool,
+        guild_limit: int,
+        merge_mode: bool,
+        pre_translated: bool,
+    ):
+        """Starts (or replaces) the background one-by-one GIF converter for a message/page."""
+        jobs = self._collect_page_gif_jobs(tweet_data, page, qt_page, merge_mode)
+        gen = _GIF_ROLL_GEN.get(msg_id, 0) + 1
+        _GIF_ROLL_GEN[msg_id] = gen
+        if not jobs or not shutil.which("ffmpeg"):
+            return
+        asyncio.create_task(
+            self._progressive_convert_gifs(
+                channel=channel,
+                msg_id=msg_id,
+                gen=gen,
+                jobs=jobs,
+                tweet_data=tweet_data,
+                page=page,
+                qt_page=qt_page,
+                spoiler=spoiler,
+                guild_limit=guild_limit,
+                merge_mode=merge_mode,
+                pre_translated=pre_translated,
+            )
+        )
+
+    async def _progressive_convert_gifs(
+        self,
+        channel: discord.abc.Messageable,
+        msg_id: int,
+        gen: int,
+        jobs: list[tuple[str, int, str]],
+        tweet_data: TweetData,
+        page: int,
+        qt_page: int,
+        spoiler: bool,
+        guild_limit: int,
+        merge_mode: bool,
+        pre_translated: bool,
+    ):
+        """Converts GIFs strictly one at a time, editing each finished GIF into the message."""
+        max_total_bytes = max(guild_limit - 256 * 1024, 1024 * 1024)
+        lock = _GIF_EDIT_LOCKS.setdefault(msg_id, asyncio.Lock())
+        try:
+            for job_idx, (prefix, media_idx, mp4_url) in enumerate(jobs):
+                if _GIF_ROLL_GEN.get(msg_id) != gen:
+                    return
+
+                try:
+                    check_msg = await channel.fetch_message(msg_id)
+                except (discord.NotFound, discord.HTTPException):
+                    return
+
+                cur_page, cur_qt_page = _extract_current_pages(check_msg)
+                if (cur_page, cur_qt_page) != (page, qt_page):
+                    return
+
+                existing_map = _build_reuse_attachment_map(check_msg)
+                base_name = f"{prefix}_{media_idx}.gif"
+                if base_name in existing_map:
+                    continue
+
+                if len(check_msg.attachments) >= 10:
+                    return
+
+                used_bytes = sum(att.size for att in check_msg.attachments)
+                remaining_bytes = max_total_bytes - used_bytes
+                remaining_jobs = max(1, len(jobs) - job_idx)
+                if remaining_bytes < 128 * 1024:
+                    print(f"[twitter gif] Out of upload budget on msg {msg_id}; leaving rest as MP4")
+                    return
+
+                per_gif_budget = min(remaining_bytes // remaining_jobs, 3 * 1024 * 1024)
+                gif_file = await self._convert_mp4_to_gif_file(
+                    mp4_url,
+                    max_bytes=max(per_gif_budget, 128 * 1024),
+                    filename=base_name,
+                    spoiler=spoiler,
+                    acquire_timeout=60.0,
+                )
+                if gif_file is None:
+                    continue
+
+                if _GIF_ROLL_GEN.get(msg_id) != gen:
+                    return
+
+                async with lock:
+                    try:
+                        fresh_msg = await channel.fetch_message(msg_id)
+                    except (discord.NotFound, discord.HTTPException):
+                        return
+
+                    cur_page, cur_qt_page = _extract_current_pages(fresh_msg)
+                    if (cur_page, cur_qt_page) != (page, qt_page) or _GIF_ROLL_GEN.get(msg_id) != gen:
+                        return
+
+                    if len(fresh_msg.attachments) >= 10:
+                        return
+
+                    reuse_map = _build_reuse_attachment_map(fresh_msg)
+                    reuse_map[base_name] = gif_file.filename
+
+                    is_pending = msg_id in self._pending_translation_msg_ids
+                    already_en = pre_translated and _has_translatable_text(tweet_data) and _is_tweet_fully_english(tweet_data)
+                    tr = (
+                        self._get_cached_translation(tweet_data.tweet_id)
+                        if (pre_translated and not is_pending and not already_en)
+                        else None
+                    )
+                    existing_mention_line = _extract_existing_mention_line(fresh_msg)
+
+                    new_view, _, _ = await self.build_tweet_layout_view(
+                        tweet=tweet_data,
+                        page=page,
+                        qt_page=qt_page,
+                        spoiler=spoiler,
+                        guild_filesize_limit=guild_limit,
+                        existing_mention_line=existing_mention_line,
+                        merge_images=merge_mode,
+                        pre_translated=(tr is not None),
+                        translation=tr,
+                        translating_pending=is_pending,
+                        already_english=already_en,
+                        reuse_attachments=reuse_map,
+                    )
+                    try:
+                        await fresh_msg.edit(
+                            view=new_view,
+                            attachments=[*fresh_msg.attachments, gif_file],
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    except discord.HTTPException as e:
+                        print(f"[twitter gif] Edit failed for msg {msg_id} ({base_name}): HTTP {e.status}: {e}")
+                        continue
+
+                # Gentle breather between edits to stay clear of Discord rate limits and keep CPU cool
+                if job_idx + 1 < len(jobs):
+                    await asyncio.sleep(1.0)
+        except Exception as e:
+            print(f"[twitter gif] Slow-roll error on msg {msg_id}: {type(e).__name__}: {e}")
+        finally:
+            if _GIF_ROLL_GEN.get(msg_id) == gen:
+                _GIF_ROLL_GEN.pop(msg_id, None)
+                _GIF_EDIT_LOCKS.pop(msg_id, None)
+
     async def _finish_pre_translation(
         self,
         sent_msg: Message,
@@ -1706,10 +1940,12 @@ class TwitterFixerMixin:
                 translating_pending=False,
                 reuse_attachments=reuse_attachments,
             )
-            await fresh_msg.edit(
-                view=new_view,
-                allowed_mentions=discord.AllowedMentions.none(),
-            )
+            lock = _GIF_EDIT_LOCKS.setdefault(sent_msg.id, asyncio.Lock())
+            async with lock:
+                await fresh_msg.edit(
+                    view=new_view,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
         except discord.HTTPException as e:
             print(f"[twitter translate] Failed to edit !en message {sent_msg.id}: HTTP {e.status}: {e}")
         except Exception as e:
@@ -1798,6 +2034,17 @@ class TwitterFixerMixin:
                             silent=is_test,
                         )
                     self._issue_suppression_token(message, source="relay", reply_id=sent_msg.id)
+                    self._schedule_progressive_gifs(
+                        channel=sent_msg.channel,
+                        msg_id=sent_msg.id,
+                        tweet_data=tweet_data,
+                        page=0,
+                        qt_page=0,
+                        spoiler=spoiler,
+                        guild_limit=guild_limit,
+                        merge_mode=merge_mode,
+                        pre_translated=pre_translate,
+                    )
                     if not is_test and message.guild and message.guild.id == ARCHIVE_PRUNE_GUILD_ID:
                         asyncio.create_task(self._delete_archived_tweet(tweet_id, message.guild.id))
                     if pending_now:
@@ -1913,6 +2160,18 @@ class TwitterFixerMixin:
                 view=view,
                 attachments=files,
             )
+            if interaction.message is not None:
+                self._schedule_progressive_gifs(
+                    channel=interaction.message.channel,
+                    msg_id=interaction.message.id,
+                    tweet_data=tweet_data,
+                    page=page,
+                    qt_page=qt_page,
+                    spoiler=spoiler,
+                    guild_limit=guild_limit,
+                    merge_mode=merge_images,
+                    pre_translated=pre_translated,
+                )
         except discord.HTTPException as e:
             print(f"[twitter page] Failed to update message for #{tweet_id}: HTTP {e.status}: {e}")
             await interaction.followup.send(

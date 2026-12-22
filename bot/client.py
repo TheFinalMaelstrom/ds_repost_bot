@@ -551,6 +551,17 @@ class MyClient(
                                     silent=is_test,
                                 )
                             print(f"[gelbooru->source] Used live tweet #{tweet_id} for Gelbooru #{post_id}")
+                            self._schedule_progressive_gifs(
+                                channel=sent_msg.channel,
+                                msg_id=sent_msg.id,
+                                tweet_data=tweet_data,
+                                page=0,
+                                qt_page=0,
+                                spoiler=should_blur,
+                                guild_limit=guild_limit,
+                                merge_mode=merge_mode,
+                                pre_translated=pre_translate,
+                            )
                             self._issue_suppression_token(message, source="relay", reply_id=sent_msg.id)
                             if not is_test and message.guild and message.guild.id == ARCHIVE_PRUNE_GUILD_ID:
                                 asyncio.create_task(self._delete_archived_tweet(tweet_id, message.guild.id))
