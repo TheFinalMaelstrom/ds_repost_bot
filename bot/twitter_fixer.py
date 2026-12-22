@@ -2112,7 +2112,7 @@ class TwitterFixerMixin:
         # Fallback 1: KV dead-tweet archive
         archive_url = await self._get_archived_tweet_url(tweet_id)
         if archive_url:
-            display_url = format_masked_link(1, archive_url, spoiler=spoiler)
+            display_url = f"{format_masked_link(1, archive_url, spoiler=spoiler)} (Archived)"
             chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
             first_reply_id: int | None = None
             for chunk in chunks:

@@ -207,9 +207,7 @@ class TweetArchiveMixin:
                 for u, m in orig_link_matches
                 if extract_tweet_id(u) == tweet_id
             )
-            display_url = format_masked_link(
-                1, archive_url, spoiler=(has_blur_role or is_orig_spoilered)
-            )
+            display_url = f"{format_masked_link(1, archive_url, spoiler=(has_blur_role or is_orig_spoilered))} (Archived)"
 
             sent = await original_msg.reply(
                 content=f"-# {display_url}",
@@ -277,6 +275,13 @@ class TweetArchiveMixin:
             for dead_url, archive_url in urls_to_swap.items():
                 if dead_url in new_content:
                     new_content = new_content.replace(dead_url, archive_url)
+                    end = new_content.find(archive_url) + len(archive_url)
+                    if new_content[end : end + 1] == ")":
+                        end += 1
+                    if new_content[end : end + 2] == "||":
+                        end += 2
+                    if not new_content[end : end + 11].startswith(" (Archived)"):
+                        new_content = new_content[:end] + " (Archived)" + new_content[end:]
 
             if new_content != fresh.content:
                 try:
@@ -430,7 +435,7 @@ class TweetArchiveMixin:
             if extract_tweet_id(u) == tweet_id
         )
         should_blur = has_blur_role or is_orig_spoilered
-        display_url = format_masked_link(1, archive_url, spoiler=should_blur)
+        display_url = f"{format_masked_link(1, archive_url, spoiler=should_blur)} (Archived)"
 
         sent = await original_msg.reply(
             content=f"-# {display_url}",
