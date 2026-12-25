@@ -255,6 +255,7 @@ GM_CHANNEL_MAP: dict[str, int] = {
     "irl": 1552620867903823884,
 }
 GM_DEFAULT_CHANNEL_ID = GM_CHANNEL_MAP["random"]
+GM_OWNER_USER_ID = 696563824022782032
 GM_MEDIA_ANIME_TAGS = {"mono"}  # media tags that default to anime instead of game
 
 # Greasemonkey media tags -> direct role IDs (can be migrated to emojis later)

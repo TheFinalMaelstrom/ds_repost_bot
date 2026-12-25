@@ -17,6 +17,7 @@ from .config import (
     GM_MEDIA_ROLE_MAP,
     GM_NAME_ROLE_MAP,
     GM_NAME_USER_MAP,
+    GM_OWNER_USER_ID,
 )
 from .utils import _normalize_emoji, build_batch_reply_chunks, format_masked_link
 
@@ -78,7 +79,13 @@ class ApiServerMixin:
         # 4) Fallback default
         return GM_DEFAULT_CHANNEL_ID
 
-    async def _resolve_gm_mentions(self, norm_tags: list[str], guild: discord.Guild) -> list[str]:
+    async def _resolve_gm_mentions(
+        self, norm_tags: list[str], guild: discord.Guild
+    ) -> tuple[list[str], list[str], list[str], list[int], list[int]]:
+        """
+        Returns (emojis, direct_mentions, emoji_mentions, ping_user_ids, ping_role_ids).
+        direct_mentions go inline before [[1]]; emoji_mentions go spoilered below.
+        """
         direct_user_ids: list[int] = []
         direct_role_ids: list[int] = []
         seen_users: set[int] = set()
@@ -100,10 +107,19 @@ class ApiServerMixin:
                 seen_roles.add(n_rid)
                 direct_role_ids.append(n_rid)
 
-        mentions: list[str] = [f"<@{uid}>" for uid in direct_user_ids]
-        mentions.extend(f"<@&{rid}>" for rid in direct_role_ids)
+        direct_mentions: list[str] = [f"<@{uid}>" for uid in direct_user_ids]
+        direct_mentions.extend(f"<@&{rid}>" for rid in direct_role_ids)
 
-        emojis = [GM_EMOJI_TAG_MAP[tag] for tag in norm_tags if tag in GM_EMOJI_TAG_MAP]
+        ping_user_ids: list[int] = list(direct_user_ids)
+        ping_role_ids: list[int] = list(direct_role_ids)
+
+        # Skip poster in !t matching (unless explicitly listed in name tags above)
+        skip_users: set[int] = set(seen_users)
+        skip_users.add(GM_OWNER_USER_ID)
+
+        emojis: list[str] = list(dict.fromkeys(GM_EMOJI_TAG_MAP[tag] for tag in norm_tags if tag in GM_EMOJI_TAG_MAP))
+        emoji_mentions: list[str] = []
+
         if emojis:
             norm_text = _normalize_emoji(" ".join(emojis))
             is_boy_post = any(_normalize_emoji(e) in norm_text for e in BOY_EMOJIS)
@@ -121,7 +137,7 @@ class ApiServerMixin:
                     if _normalize_emoji(e) in norm_text
                 }
                 for member in guild.members:
-                    if member.bot or member.id in seen_users:
+                    if member.bot or member.id in skip_users:
                         continue
                     bl_matches = BLACKLIST_RE.findall(member.display_name)
                     if bl_matches:
@@ -136,10 +152,11 @@ class ApiServerMixin:
                             continue
                     elif matched_trait_ids and not (member_role_ids & matched_trait_ids):
                         continue
-                    seen_users.add(member.id)
-                    mentions.append(member.mention)
+                    skip_users.add(member.id)
+                    ping_user_ids.append(member.id)
+                    emoji_mentions.append(member.mention)
 
-        return mentions
+        return emojis, direct_mentions, emoji_mentions, ping_user_ids, ping_role_ids
 
     async def _api_batch(self, request: web.Request) -> web.Response:
         secret = os.getenv("RELAY_API_SECRET", "").strip()
@@ -215,15 +232,29 @@ class ApiServerMixin:
                 headers=self._cors_headers(),
             )
 
-        fixed_urls, mentions = await asyncio.gather(
+        fixed_urls, (emojis, direct_mentions, emoji_mentions, ping_user_ids, ping_role_ids) = await asyncio.gather(
             asyncio.gather(*(self.fix_any_link(url) for url in links)),
             self._resolve_gm_mentions(norm_tags, channel.guild),
         )
-        link_items = [format_masked_link(idx, fixed_url) for idx, fixed_url in enumerate(fixed_urls, start=1)]
-        chunks = build_batch_reply_chunks(link_items, mentions, sep=" ", line_prefix="-# ")
 
-        allowed = discord.AllowedMentions(users=True, roles=True, everyone=False)
+        header_parts: list[str] = [f"<@{GM_OWNER_USER_ID}>"]
+        if emojis or direct_mentions:
+            header_parts.append("ping")
+        if emojis:
+            header_parts.append("!t " + " ".join(emojis))
+        header_parts.extend(direct_mentions)
+
+        link_items = [format_masked_link(idx, fixed_url) for idx, fixed_url in enumerate(fixed_urls, start=1)]
+        line_items = [*header_parts, *link_items]
+        chunks = build_batch_reply_chunks(line_items, emoji_mentions, sep=" ", line_prefix="-# ")
+
+        allowed = discord.AllowedMentions(
+            users=[discord.Object(id=uid) for uid in ping_user_ids[:100]] if ping_user_ids else False,
+            roles=[discord.Object(id=rid) for rid in ping_role_ids[:100]] if ping_role_ids else False,
+            everyone=False,
+        )
         first_msg_id: int | None = None
+        total_mentions = len(direct_mentions) + len(emoji_mentions)
         try:
             for chunk in chunks:
                 sent_msg = await channel.send(content=chunk, allowed_mentions=allowed)
@@ -240,7 +271,7 @@ class ApiServerMixin:
             )
 
         print(
-            f"[api] Posted batch ({len(links)} links, {len(mentions)} mentions) "
+            f"[api] Posted batch ({len(links)} links, {total_mentions} mentions) "
             f"to #{getattr(channel, 'name', channel_id)} tags={norm_tags}"
         )
         return web.json_response(
@@ -249,7 +280,7 @@ class ApiServerMixin:
                 "channel_id": str(channel_id),
                 "message_id": str(first_msg_id) if first_msg_id else None,
                 "link_count": len(links),
-                "mention_count": len(mentions),
+                "mention_count": total_mentions,
             },
             headers=self._cors_headers(),
         )
