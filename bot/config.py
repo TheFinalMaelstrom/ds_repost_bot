@@ -244,3 +244,64 @@ GELBOORU_BAD_SOURCE_TAGS = {
     "bad_tumblr_id",
     "bad_nico_id",
 }
+
+# ==========================================
+# GREASEMONKEY 4/4 -> RELAY BATCH API
+# ==========================================
+GM_CHANNEL_MAP: dict[str, int] = {
+    "random": 1518715376848998592,
+    "game": 1518715376848998593,
+    "anime": 1583778006953107498,
+    "irl": 1552620867903823884,
+}
+GM_DEFAULT_CHANNEL_ID = GM_CHANNEL_MAP["random"]
+GM_MEDIA_ANIME_TAGS = {"mono"}  # media tags that default to anime instead of game
+
+# Greasemonkey media tags -> direct role IDs (can be migrated to emojis later)
+GM_MEDIA_ROLE_MAP: dict[str, int] = {
+    "fate": 1557308005735727164,
+    "poke": 1558776797141925978,
+    "zzz": 1532406509810487439,
+    "ba": 1572323433960702153,
+    "touhou": 1584544347947270285,
+    "uma": 1575135905134682143,
+    "genshin": 1576805475000000676,
+    "mono": 1576446847092920370,
+}
+
+# Greasemonkey mod / dynamic / action tags -> !t emojis (matched with blacklist & boy-lover rules)
+GM_EMOJI_TAG_MAP: dict[str, str] = {
+    # mod
+    "4eyes": "\U0001f453",
+    "fat": "\U0001f437",
+    "brown": "\U0001f90e",
+    "old": "\U0001f9d3",
+    "athletic": "\U0001f4aa",
+    "feet": "\U0001f9b6",
+    "futa": "\U0001f346",
+    "armpit": "\U0001f573\ufe0f",
+    "rule63": "\U0001f500",
+    "loli": "\U0001f36d",
+    "furry": "\U0001f43e",
+    "short": "\U0001f4cf",
+    # dynamic
+    "zoo": "\U0001f434",
+    "boy": "\u2642\ufe0f",
+    "incest": "\U0001f9ec",
+    "yuri": "\U0001f338",
+    # action
+    "paizuri": "\U0001f352",
+    "blowjob": "\U0001f32c\ufe0f",
+    "handjob": "\u270a",
+}
+
+# Greasemonkey name tags -> direct user IDs and role IDs
+GM_NAME_USER_MAP: dict[str, int] = {
+    "rome": 267358167636246529,
+    "fran": 656965468338388992,
+    "nathan": 535120133128060928,
+}
+GM_NAME_ROLE_MAP: dict[str, int] = {
+    "5sins": 1584193956957261884,
+    "5sin": 1584193956957261884,
+}

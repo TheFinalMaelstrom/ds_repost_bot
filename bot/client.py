@@ -6,6 +6,7 @@ import aiohttp
 import discord
 from discord import Message, app_commands
 
+from .api_server import ApiServerMixin
 from .config import (
     ARCHIVE_PRUNE_GUILD_ID,
     BLUR_ROLE_ID,
@@ -41,6 +42,7 @@ from .utils import (
 
 
 class MyClient(
+    ApiServerMixin,
     SuppressionMixin,
     TweetArchiveMixin,
     MediaServicesMixin,
@@ -61,6 +63,7 @@ class MyClient(
         self._translation_cache: dict[str, tuple[dict[str, str], float]] = {}
         self._pending_translation_msg_ids: set[int] = set()
         self._suppression_tokens: dict[int, SuppressionToken] = {}
+        self._web_runner = None
 
         self.tree = app_commands.CommandTree(self)
         self._register_app_commands()
@@ -122,6 +125,7 @@ class MyClient(
         # Keeps !roles and !commands buttons working across bot restarts
         self.add_view(MainRoleMenuView())
         self.add_view(CommandsMenuView())
+        await self.start_api_server()
         try:
             synced = await self.tree.sync()
             print(f"Synced {len(synced)} slash command(s).")
@@ -129,6 +133,7 @@ class MyClient(
             print(f"Failed to sync slash commands: {e}")
 
     async def close(self):
+        await self.stop_api_server()
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
         await super().close()
