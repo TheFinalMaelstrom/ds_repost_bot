@@ -7,6 +7,7 @@ import discord
 
 from .config import (
     BLACKLIST_RE,
+    BLUR_EMOJIS,
     BOY_EMOJIS,
     BOY_LOVER_ROLE_ID,
     EMOJI_TRAIT_MAP,
@@ -244,7 +245,9 @@ class ApiServerMixin:
             header_parts.append("!t " + " ".join(emojis))
         header_parts.extend(direct_mentions)
 
-        link_items = [format_masked_link(idx, fixed_url) for idx, fixed_url in enumerate(fixed_urls, start=1)]
+        norm_emoji_text = _normalize_emoji(" ".join(emojis))
+        should_blur = any(_normalize_emoji(e) in norm_emoji_text for e in BLUR_EMOJIS)
+        link_items = [format_masked_link(idx, fixed_url, spoiler=should_blur) for idx, fixed_url in enumerate(fixed_urls, start=1)]
         line_items = [*header_parts, *link_items]
         chunks = build_batch_reply_chunks(line_items, emoji_mentions, sep=" ", line_prefix="-# ")
 

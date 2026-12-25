@@ -94,6 +94,11 @@ EMOJI_TRAIT_MAP: dict[str, int] = {
     if emoji and int(rid) != BOY_LOVER_ROLE_ID
 }
 
+# Emojis that trigger automatic spoiler/blur (auto-built from BLUR_ROLE_ID)
+BLUR_EMOJIS: set[str] = {
+    emoji for emoji, rid in EMOJI_TRAIT_MAP.items() if rid == BLUR_ROLE_ID
+}
+
 # Matches raw social domains AND fixed/alternative embed domains (used for BLUR_ROLE_ID)
 SOCIAL_LINK_RE = re.compile(
     r'https?://(?:'

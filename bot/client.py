@@ -38,6 +38,7 @@ from .utils import (
     extract_tweet_id,
     fix_social_links,
     format_masked_link,
+    has_blur_emoji,
 )
 
 
@@ -399,7 +400,7 @@ class MyClient(
         else:
             fixed_links = await asyncio.gather(*(self.fix_any_link(url) for _, url, _ in picked))
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions) or has_blur_emoji(replied_msg.content)
         display_links: list[str] = []
         for (idx, _, url_match), fixed_link in zip(picked, fixed_links):
             is_blurred = has_blur_role or _is_link_spoilered(replied_msg.content, url_match)
@@ -426,7 +427,7 @@ class MyClient(
         if len(link_matches) < 2:
             return
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content)
         has_gelbooru = any(extract_gelbooru_post_id(url) for url, _ in link_matches)
 
         async def _get_pings():
@@ -490,7 +491,7 @@ class MyClient(
         if not post_id:
             return
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content)
         should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
         merge_mode = bool(re.search(r'(?:^|\s)!m(?:\s|$)', message.content, re.IGNORECASE))
         pre_translate = bool(re.search(r'(?:^|\s)!en(?:\s|$)', message.content, re.IGNORECASE))
@@ -666,7 +667,7 @@ class MyClient(
         if fixed_url == raw_url:
             return
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content)
         should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
         display_url = format_masked_link(1, fixed_url, spoiler=should_blur)
 
@@ -778,7 +779,7 @@ class MyClient(
         # ==========================================
         # 5. SINGLE-LINK BLUR ROLE HANDLING
         # ==========================================
-        has_blur_role = any(role.id == BLUR_ROLE_ID for role in message.role_mentions)
+        has_blur_role = any(role.id == BLUR_ROLE_ID for role in message.role_mentions) or has_blur_emoji(message.content)
         has_social_link = bool(SOCIAL_LINK_RE.search(message.content))
         links_all_spoilered = all_social_links_spoilered(message.content)
 

@@ -5,6 +5,7 @@ from urllib.parse import parse_qs, urlparse
 import discord
 
 from .config import (
+    BLUR_EMOJIS,
     DEAD_TWEET_KEYWORDS,
     SOCIAL_LINK_RE,
     TIKTOK_NO_MEDIA_BLOCK_KEYWORDS,
@@ -116,6 +117,17 @@ def all_social_links_spoilered(text: str) -> bool:
 def _normalize_emoji(text: str) -> str:
     """Strips invisible variation selectors so emojis match reliably."""
     return text.replace("\ufe0f", "")
+
+def has_blur_emoji(text: str) -> bool:
+    """True if text contains a !t command with a blur-triggering emoji (e.g. !t <blood drop>)."""
+    if not text or not BLUR_EMOJIS:
+        return False
+    m = re.search(r'(?:^|\s)!t\b(.*)$', text, re.IGNORECASE | re.DOTALL)
+    if not m:
+        return False
+    norm_tail = _normalize_emoji(m.group(1))
+    return any(_normalize_emoji(e) in norm_tail for e in BLUR_EMOJIS)
+
 
 
 def _extract_meta_content(html: str, prop: str) -> str | None:

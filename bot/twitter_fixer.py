@@ -39,6 +39,7 @@ from .utils import (
     extract_link_matches,
     fix_social_links,
     format_masked_link,
+    has_blur_emoji,
 )
 
 # Max characters allowed across all TextDisplay components in a Components V2 message
@@ -2159,7 +2160,7 @@ class TwitterFixerMixin:
             return
 
         tweet_id = m.group(2)
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content)
         spoiler = has_blur_role or _is_link_spoilered(message.content, url_match)
         merge_mode = bool(re.search(r'(?:^|\s)!m(?:\s|$)', message.content, re.IGNORECASE))
         pre_translate = bool(re.search(r'(?:^|\s)!en(?:\s|$)', message.content, re.IGNORECASE))
