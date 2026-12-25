@@ -260,6 +260,8 @@ def _parse_fxtwitter_v2(data: dict, fallback_id: str) -> TweetData | None:
 _FFMPEG_SEM = asyncio.Semaphore(1)
 _GIF_ROLL_GEN: dict[int, int] = {}
 _GIF_EDIT_LOCKS: dict[int, asyncio.Lock] = {}
+_TWITTER_REPLY_MAP: dict[int, dict] = {}
+_TWITTER_REPLY_MAP_MAX = 500
 
 
 async def _run_ffmpeg_gif(
@@ -1954,6 +1956,142 @@ class TwitterFixerMixin:
                 _GIF_EDIT_LOCKS.pop(msg_id, None)
 
 
+    def _record_twitter_reply(
+        self,
+        orig_msg_id: int,
+        reply_msg_id: int,
+        channel_id: int,
+        tweet_id: str,
+        spoiler: bool,
+        merge_mode: bool,
+        pre_translated: bool,
+        guild_limit: int,
+    ):
+        if len(_TWITTER_REPLY_MAP) >= _TWITTER_REPLY_MAP_MAX:
+            _TWITTER_REPLY_MAP.pop(next(iter(_TWITTER_REPLY_MAP)), None)
+        _TWITTER_REPLY_MAP[orig_msg_id] = {
+            "reply_id": reply_msg_id,
+            "channel_id": channel_id,
+            "tweet_id": tweet_id,
+            "spoiler": spoiler,
+            "merge": merge_mode,
+            "pre_translated": pre_translated,
+            "guild_limit": guild_limit,
+        }
+
+    async def handle_original_tweet_message_edit(self, orig_msg_id: int, new_content: str):
+        """
+        Applies !en / !m edits made on a user's already-sent tweet (or Gelbooru->tweet) message
+        by editing Relay's existing Components V2 reply in place.
+        """
+        entry = _TWITTER_REPLY_MAP.get(orig_msg_id)
+        if not entry:
+            return
+
+        want_merge = bool(re.search(r'(?:^|\s)!m(?:\s|$)', new_content, re.IGNORECASE))
+        want_en = bool(re.search(r'(?:^|\s)!en(?:\s|$)', new_content, re.IGNORECASE))
+
+        merge_changed = want_merge != entry["merge"]
+        en_changed = want_en != entry["pre_translated"]
+        if not merge_changed and not en_changed:
+            return
+
+        reply_id = entry["reply_id"]
+        channel_id = entry["channel_id"]
+        tweet_id = entry["tweet_id"]
+        spoiler = entry["spoiler"]
+        guild_limit = entry["guild_limit"]
+
+        entry["merge"] = want_merge
+        entry["pre_translated"] = want_en
+
+        tweet_data = await self.fetch_tweet(tweet_id)
+        if tweet_data is None:
+            return
+
+        # Cancel any stale GIF slow-roll if merge layout changed
+        if merge_changed:
+            _GIF_ROLL_GEN[reply_id] = _GIF_ROLL_GEN.get(reply_id, 0) + 1
+
+        needs_translation = want_en and _has_translatable_text(tweet_data)
+        already_english = needs_translation and _is_tweet_fully_english(tweet_data)
+        needs_gemini = needs_translation and not already_english
+        cached_tr = self._get_cached_translation(tweet_id) if needs_gemini else None
+        pending_now = needs_gemini and cached_tr is None
+
+        channel = self._get_messageable(channel_id)
+        lock = _GIF_EDIT_LOCKS.setdefault(reply_id, asyncio.Lock())
+        async with lock:
+            try:
+                reply_msg = await channel.fetch_message(reply_id)
+            except (discord.NotFound, discord.HTTPException):
+                _TWITTER_REPLY_MAP.pop(orig_msg_id, None)
+                return
+
+            cur_page, cur_qt_page = _extract_current_pages(reply_msg)
+            target_page = 0 if merge_changed else cur_page
+            existing_mention_line = _extract_existing_mention_line(reply_msg)
+            reuse_map = None if merge_changed else _build_reuse_attachment_map(reply_msg)
+
+            new_view, new_files, _ = await self.build_tweet_layout_view(
+                tweet=tweet_data,
+                page=target_page,
+                qt_page=cur_qt_page,
+                spoiler=spoiler,
+                guild_filesize_limit=guild_limit,
+                existing_mention_line=existing_mention_line,
+                merge_images=want_merge,
+                pre_translated=(cached_tr is not None),
+                translation=cached_tr,
+                translating_pending=pending_now,
+                already_english=already_english,
+                reuse_attachments=reuse_map,
+            )
+
+            try:
+                if merge_changed:
+                    await reply_msg.edit(
+                        view=new_view,
+                        attachments=new_files,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                else:
+                    await reply_msg.edit(
+                        view=new_view,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+            except discord.HTTPException as e:
+                print(f"[twitter edit] Failed to edit reply {reply_id} for orig {orig_msg_id}: HTTP {e.status}: {e}")
+                return
+
+        if merge_changed:
+            self._schedule_progressive_gifs(
+                channel=channel,
+                msg_id=reply_id,
+                tweet_data=tweet_data,
+                page=target_page,
+                qt_page=cur_qt_page,
+                spoiler=spoiler,
+                guild_limit=guild_limit,
+                merge_mode=want_merge,
+                pre_translated=want_en,
+            )
+
+        if pending_now:
+            asyncio.create_task(
+                self._finish_pre_translation(
+                    sent_msg=reply_msg,
+                    tweet_data=tweet_data,
+                    spoiler=spoiler,
+                    guild_limit=guild_limit,
+                    merge_mode=want_merge,
+                )
+            )
+        elif not want_en:
+            self._pending_translation_msg_ids.discard(reply_id)
+
+        print(f"[twitter edit] Applied edits on reply {reply_id} (orig={orig_msg_id}, !m={want_merge}, !en={want_en})")
+
     async def _finish_pre_translation(
         self,
         sent_msg: Message,
@@ -2082,6 +2220,16 @@ class TwitterFixerMixin:
                             silent=is_test,
                         )
                     self._issue_suppression_token(message, source="relay", reply_id=sent_msg.id)
+                    self._record_twitter_reply(
+                        orig_msg_id=message.id,
+                        reply_msg_id=sent_msg.id,
+                        channel_id=sent_msg.channel.id,
+                        tweet_id=tweet_id,
+                        spoiler=spoiler,
+                        merge_mode=merge_mode,
+                        pre_translated=pre_translate,
+                        guild_limit=guild_limit,
+                    )
                     self._schedule_progressive_gifs(
                         channel=sent_msg.channel,
                         msg_id=sent_msg.id,

@@ -157,6 +157,10 @@ class MyClient(
         raw_embeds = data.get("embeds")
         raw_comps = data.get("components")
 
+        # 0) Apply !en / !m edited into an already-sent tweet/Gelbooru->tweet message
+        if isinstance(data.get("content"), str):
+            asyncio.create_task(self.handle_original_tweet_message_edit(msg_id, data["content"]))
+
         # 1) Suppression token recovery
         token = self._suppression_tokens.get(msg_id)
         if token is not None:
@@ -550,6 +554,16 @@ class MyClient(
                                     silent=is_test,
                                 )
                             print(f"[gelbooru->source] Used live tweet #{tweet_id} for Gelbooru #{post_id}")
+                            self._record_twitter_reply(
+                                orig_msg_id=message.id,
+                                reply_msg_id=sent_msg.id,
+                                channel_id=sent_msg.channel.id,
+                                tweet_id=tweet_id,
+                                spoiler=should_blur,
+                                merge_mode=merge_mode,
+                                pre_translated=pre_translate,
+                                guild_limit=guild_limit,
+                            )
                             self._schedule_progressive_gifs(
                                 channel=sent_msg.channel,
                                 msg_id=sent_msg.id,
