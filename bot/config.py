@@ -105,6 +105,16 @@ SOCIAL_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Matches raw TikTok / Instagram / Reddit links handled directly by Relay
+RAW_SOCIAL_LINK_RE = re.compile(
+    r'https?://(?:'
+    r'(?:[a-z0-9-]+\.)?tiktok\.com|'
+    r'(?:[a-z0-9-]+\.)?instagram\.com|'
+    r'(?:[a-z0-9-]+\.)?reddit\.com'
+    r')',
+    re.IGNORECASE,
+)
+
 # Matches Twitter/X & Twitter-fixer status URLs (incl. /i/web/status/...)
 TWEET_URL_RE = re.compile(
     r'https?://(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)/((?:i/web|[^/\s<>|]+))/status/(\d+)[^\s<>|)]*',

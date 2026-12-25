@@ -1,10 +1,8 @@
 import html as html_lib
-import os
 import re
 from urllib.parse import parse_qs, urlparse
 
 import discord
-from discord import Message
 
 from .config import (
     DEAD_TWEET_KEYWORDS,
@@ -113,15 +111,6 @@ def all_social_links_spoilered(text: str) -> bool:
         return False
     return all(_is_link_spoilered(text, m) for m in matches)
 
-
-def is_keto(message: Message) -> bool:
-    """True if the message was authored by the Keto bot."""
-    if not message.author.bot:
-        return False
-    keto_id = int(os.getenv("KETO_BOT_ID", "0") or 0)
-    if keto_id:
-        return message.author.id == keto_id
-    return "keto" in message.author.name.lower()
 
 
 def _normalize_emoji(text: str) -> str:

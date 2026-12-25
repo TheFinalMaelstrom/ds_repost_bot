@@ -12,7 +12,7 @@ from .config import SUPPRESS_CHECK_INTERVALS, SUPPRESS_MAX_ATTEMPTS
 class SuppressionToken:
     original_id: int
     channel_id: int
-    source: str                 # "relay" or "keto"
+    source: str                 # "relay"
     reply_id: int | None = None
     created_at: float = field(default_factory=time.monotonic)
     attempts: int = 0
@@ -111,7 +111,7 @@ class SuppressionMixin:
         reply_id: int | None = None,
     ) -> SuppressionToken:
         """
-        Pairs a Keto or Relay fixed-link reply with a SuppressionToken so the original
+        Pairs a Relay fixed-link reply with a SuppressionToken so the original
         message's embeds are guaranteed to be suppressed and logged.
         """
         existing = self._suppression_tokens.get(original_msg.id)

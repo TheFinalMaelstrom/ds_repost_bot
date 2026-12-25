@@ -10,6 +10,7 @@ from .config import (
     ARCHIVE_PRUNE_GUILD_ID,
     BLUR_ROLE_ID,
     PRUNE_ROLE_ID,
+    RAW_SOCIAL_LINK_RE,
     RAW_TWEET_URL_RE,
     SOCIAL_LINK_RE,
     TWEET_FIXER_URL_RE,
@@ -36,7 +37,6 @@ from .utils import (
     extract_tweet_id,
     fix_social_links,
     format_masked_link,
-    is_keto,
 )
 
 
@@ -56,7 +56,6 @@ class MyClient(
         self._tweet_edit_locks: dict[int, asyncio.Lock] = {}
         self._tweet_watch_ids: set[int] = set()
         self._external_dead_tweet_watch: dict[int, dict] = {}
-        self._keto_claimed_originals: set[int] = set()
         self._gelbooru_cache: dict[str, tuple[str, float]] = {}
         self._tweet_cache: dict[str, tuple[TweetData, float]] = {}
         self._translation_cache: dict[str, tuple[dict[str, str], float]] = {}
@@ -150,7 +149,7 @@ class MyClient(
         """
         Handles MESSAGE_UPDATE events even with max_messages=None (disabled message cache):
         1) Immediately re-suppresses embeds on any tracked SuppressionToken.
-        2) Immediately swaps dead Twitter embeds on Keto replies / user fixer links (incl. Components V2).
+        2) Immediately swaps dead Twitter embeds on user fixer / !u links (incl. Components V2).
         3) Immediately swaps 18+ blocked tnktok & dead Twitter embeds on bot replies.
         """
         msg_id = payload.message_id
@@ -172,7 +171,7 @@ class MyClient(
         if not raw_embeds and not raw_comps:
             return
 
-        # 2) External dead tweet watch (Keto reply or user single fixer link)
+        # 2) External dead tweet watch (user single fixer / !u link)
         ext_info = self._external_dead_tweet_watch.get(msg_id)
         if ext_info is not None:
             await self._handle_external_dead_tweet_raw(msg_id, data, ext_info)
@@ -633,66 +632,53 @@ class MyClient(
 
         self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
 
+    async def handle_single_social_message(self, message: Message, is_test: bool = False):
+        """
+        Directly fixes single raw TikTok / Instagram / Reddit links (replaces Keto):
+        rewrites to tnktok.com / toinstagram.com / vxreddit.com, fuses !t pings,
+        handles BLUR_ROLE_ID / ||spoiler||, checks 18+ tnktok fallback, and suppresses original.
+        """
+        link_matches = extract_link_matches(message.content)
+        if len(link_matches) != 1:
+            return
+
+        raw_url, url_match = link_matches[0]
+        fixed_url = fix_social_links(raw_url)
+        if fixed_url == raw_url:
+            return
+
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions)
+        should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
+        display_url = format_masked_link(1, fixed_url, spoiler=should_blur)
+
+        async with self.action_lock:
+            members_to_ping = await get_emoji_tag_members(message, include_author=is_test)
+        mentions = [m.mention for m in members_to_ping]
+        chunks = build_batch_reply_chunks([display_url], mentions, line_prefix="-# ")
+
+        allowed = (
+            discord.AllowedMentions.none()
+            if is_test
+            else discord.AllowedMentions(users=True, roles=False, everyone=False)
+        )
+        first_reply_id: int | None = None
+        for chunk in chunks:
+            sent_msg = await message.reply(
+                content=chunk,
+                allowed_mentions=allowed,
+                mention_author=False,
+                silent=is_test,
+            )
+            if first_reply_id is None:
+                first_reply_id = sent_msg.id
+            self._schedule_tnktok_check(sent_msg)
+
+        self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
+
     async def on_message(self, message: Message):
         if message.author == self.user or message.guild is None:
             return
 
-        # ==========================================
-        # 0. HANDLE KETO REPLIES
-        # ==========================================
-        if is_keto(message):
-            if message.reference and message.reference.message_id:
-                try:
-                    ref = await message.channel.fetch_message(message.reference.message_id)
-                except (discord.NotFound, discord.HTTPException) as e:
-                    print(f"Keto reply: could not fetch referenced message: {e}")
-                    return
-
-                has_unhide_cmd = bool(re.search(r'(?:^|\s)!u(?:\s|$)', ref.content, re.IGNORECASE))
-                link_count = len(extract_links(ref.content))
-                is_raw_tweet = bool(RAW_TWEET_URL_RE.search(ref.content))
-
-                if is_raw_tweet or has_unhide_cmd or link_count >= 2:
-                    try:
-                        await message.delete()
-                        if is_raw_tweet:
-                            reason = "Twitter/X handled natively"
-                        elif has_unhide_cmd:
-                            reason = "!u"
-                        else:
-                            reason = f"{link_count} links"
-                        print(f"Deleted Keto's reply due to {reason}.")
-                    except discord.Forbidden:
-                        print("Missing 'Manage Messages' to delete Keto's reply.")
-                    except discord.HTTPException as e:
-                        print(f"Failed to delete Keto's reply: {e}")
-
-                    if link_count >= 2 and not has_unhide_cmd:
-                        self._issue_suppression_token(ref, source="relay")
-                    return
-
-                if any(r.id == BLUR_ROLE_ID for r in ref.role_mentions):
-                    if all_social_links_spoilered(ref.content):
-                        return
-                    try:
-                        await message.delete()
-                        print("Deleted Keto's reply to a blurred message.")
-                    except discord.Forbidden:
-                        print("Missing 'Manage Messages' to delete Keto's reply.")
-                    except discord.HTTPException as e:
-                        print(f"Failed to delete Keto's reply: {e}")
-                    return
-
-                is_ref_test = bool(re.match(r'^\s*!test(?:\s|$)', ref.content, re.IGNORECASE))
-                self._keto_claimed_originals.add(ref.id)
-                self._issue_suppression_token(ref, source="keto", reply_id=message.id)
-                self._schedule_external_dead_tweet_watch(
-                    watched_msg=message,
-                    original_msg=ref,
-                    is_keto_reply=True,
-                    is_test=is_ref_test,
-                )
-            return
 
         if message.author.bot:
             return
@@ -764,6 +750,13 @@ class MyClient(
             return
 
         # ==========================================
+        # 4.6. SINGLE RAW TIKTOK / INSTAGRAM / REDDIT LINK
+        # ==========================================
+        if len(links) == 1 and not has_unhide_cmd and RAW_SOCIAL_LINK_RE.search(links[0]):
+            await self.handle_single_social_message(message, is_test=is_test)
+            return
+
+        # ==========================================
         # 5. SINGLE-LINK BLUR ROLE HANDLING
         # ==========================================
         has_blur_role = any(role.id == BLUR_ROLE_ID for role in message.role_mentions)
@@ -790,7 +783,7 @@ class MyClient(
             return
 
         # ==========================================
-        # 6. SINGLE TWEET LINK WATCH (fixer links, !u, or raw x.com fallback)
+        # 6. SINGLE TWEET LINK WATCH (fixer links or !u)
         # ==========================================
         if len(links) == 1:
             if (not has_unhide_cmd and TWEET_FIXER_URL_RE.search(links[0])) or (
@@ -799,11 +792,8 @@ class MyClient(
                 self._schedule_external_dead_tweet_watch(
                     watched_msg=message,
                     original_msg=message,
-                    is_keto_reply=False,
                     is_test=is_test,
                 )
-            elif not has_unhide_cmd and TWEET_URL_RE.search(links[0]):
-                self._schedule_unhandled_tweet_watch(message, is_test=is_test)
 
         # ==========================================
         # 7. STANDALONE !t EMOJI TAGS (0 or 1 link)

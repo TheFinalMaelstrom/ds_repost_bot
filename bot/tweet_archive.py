@@ -139,19 +139,18 @@ class TweetArchiveMixin:
         self,
         watched_msg: Message,
         original_msg: Message,
-        is_keto_reply: bool,
         is_test: bool = False,
     ):
         """
-        Watches a Keto reply or a user single-link message for dead vs live tweet embeds.
+        Watches a user single-link fixer or !u tweet message for dead vs live tweet embeds.
         - Dead + archived -> pulls saved copy (kept for 90 days).
         - Live + archived (in ARCHIVE_PRUNE_GUILD_ID, non-!test) -> prunes saved copy.
         """
         m = TWEET_URL_RE.search(watched_msg.content) or TWEET_URL_RE.search(original_msg.content)
         if not m:
             print(
-                f"[tweet archive][WATCH-SKIP] msg={watched_msg.id} orig={original_msg.id} "
-                f"keto={is_keto_reply}: no tweet ID found"
+                f"[tweet archive][WATCH-SKIP] msg={watched_msg.id} orig={original_msg.id}: "
+                f"no tweet ID found"
             )
             return
 
@@ -167,63 +166,13 @@ class TweetArchiveMixin:
             "guild_id": guild_id,
             "original_id": original_msg.id,
             "tweet_id": tweet_id,
-            "is_keto_reply": is_keto_reply,
             "is_test": is_test,
         }
         print(
             f"[tweet archive][WATCH+] tweet=#{tweet_id} watched={watched_msg.id} "
-            f"orig={original_msg.id} keto={is_keto_reply} guild={guild_id} test={is_test}"
+            f"orig={original_msg.id} guild={guild_id} test={is_test}"
         )
         asyncio.create_task(self._verify_external_dead_tweet(watched_msg.id))
-
-    def _schedule_unhandled_tweet_watch(self, original_msg: Message, is_test: bool = False):
-        """
-        Fallback watcher for single raw x.com/twitter.com links:
-        if Keto never replies (e.g., silently ignores a dead tweet), checks KV archive.
-        """
-        m = TWEET_URL_RE.search(original_msg.content)
-        if not m:
-            return
-        tweet_id = m.group(2)
-        asyncio.create_task(self._verify_unhandled_tweet(original_msg, tweet_id, is_test=is_test))
-
-    async def _verify_unhandled_tweet(self, original_msg: Message, tweet_id: str, is_test: bool = False):
-        try:
-            await asyncio.sleep(5.0)
-            if original_msg.id in self._keto_claimed_originals:
-                return
-
-            archive_url = await self._get_archived_tweet_url(tweet_id)
-            if not archive_url:
-                return
-
-            if await self._probe_tweet_url_status(f"https://fixvx.com/i/status/{tweet_id}") != "dead":
-                return
-
-            has_blur_role = any(r.id == BLUR_ROLE_ID for r in original_msg.role_mentions)
-            orig_link_matches = extract_link_matches(original_msg.content)
-            is_orig_spoilered = any(
-                _is_link_spoilered(original_msg.content, m)
-                for u, m in orig_link_matches
-                if extract_tweet_id(u) == tweet_id
-            )
-            display_url = f"{format_masked_link(1, archive_url, spoiler=(has_blur_role or is_orig_spoilered))} (Archived)"
-
-            sent = await original_msg.reply(
-                content=f"-# {display_url}",
-                allowed_mentions=discord.AllowedMentions.none(),
-                mention_author=False,
-                silent=is_test,
-            )
-            print(
-                f"[tweet archive][KEEP] Keto did not reply; posted archive fallback {archive_url} "
-                f"for dead tweet #{tweet_id} (saved copy kept for 90-day TTL)"
-            )
-            self._issue_suppression_token(original_msg, source="relay", reply_id=sent.id)
-        except Exception as e:
-            print(f"[tweet archive unhandled] Error: {e}")
-        finally:
-            self._keto_claimed_originals.discard(original_msg.id)
 
     async def _replace_dead_tweets_in_bot_msg(self, msg: Message) -> set[str]:
         """
@@ -362,7 +311,6 @@ class TweetArchiveMixin:
         raw_embeds = raw.get("embeds") or []
         raw_attach = raw.get("attachments") or []
         raw_comps = raw.get("components") or []
-        content_lower = (raw.get("content") or "").lower()
 
         embeds = [discord.Embed.from_dict(e) for e in raw_embeds]
         comp_text, comp_has_media = _extract_raw_component_info(raw_comps)
@@ -377,25 +325,14 @@ class TweetArchiveMixin:
             else:
                 is_dead_comp = any(
                     kw in comp_text
-                    for kw in (*DEAD_TWEET_KEYWORDS, "not found", "couldn't", "could not", "unavailable", "❌")
+                    for kw in (*DEAD_TWEET_KEYWORDS, "not found", "couldn't", "could not", "unavailable", "\u274c")
                 )
 
-        is_dead_keto_text = (
-            info.get("is_keto_reply")
-            and not embeds
-            and not raw_comps
-            and bool(content_lower)
-            and any(
-                kw in content_lower
-                for kw in (*DEAD_TWEET_KEYWORDS, "not found", "couldn't", "could not", "unavailable", "❌")
-            )
-        )
-
-        return has_rendered, (is_dead_embed or is_dead_comp or is_dead_keto_text)
+        return has_rendered, (is_dead_embed or is_dead_comp)
 
     async def _handle_external_dead_tweet_raw(self, watched_id: int, raw: dict, info: dict) -> bool:
         """
-        Handles a dead tweet on Keto's reply or a user's single-link message using raw JSON
+        Handles a dead tweet on a user's single-link fixer or !u message using raw JSON
         (works for legacy Embeds AND Components V2).
         Returns True if the dead tweet archive was triggered & posted.
         """
@@ -420,12 +357,6 @@ class TweetArchiveMixin:
         except (discord.NotFound, discord.HTTPException):
             return True
 
-        if info["is_keto_reply"]:
-            try:
-                await self.http.delete_message(info["channel_id"], watched_id)
-                print(f"[tweet archive] Deleted Keto's dead-tweet reply {watched_id}")
-            except (discord.Forbidden, discord.HTTPException):
-                pass
 
         has_blur_role = any(r.id == BLUR_ROLE_ID for r in original_msg.role_mentions)
         orig_link_matches = extract_link_matches(original_msg.content)

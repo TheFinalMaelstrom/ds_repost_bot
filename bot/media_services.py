@@ -17,7 +17,9 @@ from .config import (
     MIME_MAP,
     TIKTOK_NO_MEDIA_BLOCK_KEYWORDS,
     TIKTOK_STRICT_BLOCK_KEYWORDS,
+    SOCIAL_LINK_RE,
     TNKTOK_URL_RE,
+    TWEET_URL_RE,
 )
 from .utils import (
     _extract_gelbooru_media_urls,
@@ -418,9 +420,36 @@ class MediaServicesMixin:
         return short_url
 
     async def fix_any_link(self, url: str) -> str:
-        """Fixes social links or Gelbooru links."""
-        if extract_gelbooru_post_id(url):
-            return await self.fix_gelbooru_link(url)
+        """
+        Fixes social links or Gelbooru links.
+        For Gelbooru (used by batch 2+ links and !1/!2 picks): tries the post's live,
+        verified source first (Twitter/X -> fixvx.com, TikTok/IG/Reddit -> verified fixer),
+        falling back to the Gelbooru KV card (reusing already-fetched metadata).
+        """
+        post_id = extract_gelbooru_post_id(url)
+        if post_id:
+            meta = await self.fetch_gelbooru_metadata(post_id)
+            raw_source = (meta.get("source") or "").strip()
+            src_links = extract_links(raw_source) if raw_source else []
+            source_url = src_links[0] if src_links else ""
+            bad_source = bool(meta.get("has_bad_source_tag"))
+
+            if source_url and not bad_source:
+                tw_match = TWEET_URL_RE.search(source_url)
+                if tw_match:
+                    tweet_id = tw_match.group(2)
+                    tweet_data = await self.fetch_tweet(tweet_id)
+                    if tweet_data is not None and tweet_data.media:
+                        print(f"[gelbooru->source][batch] Used live tweet #{tweet_id} for Gelbooru #{post_id}")
+                        return fix_social_links(f"https://x.com/{tweet_data.author_handle}/status/{tweet_id}")
+                elif SOCIAL_LINK_RE.search(source_url):
+                    fixed_source = fix_social_links(source_url)
+                    if await self._probe_embeddable_social_url(fixed_source):
+                        print(f"[gelbooru->source][batch] Used verified social source for Gelbooru #{post_id}: {fixed_source}")
+                        return fixed_source
+
+            return await self.fix_gelbooru_link(url, prefetched=meta)
+
         return fix_social_links(url)
 
     # ------------------------------------------
