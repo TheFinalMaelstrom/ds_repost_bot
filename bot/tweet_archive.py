@@ -21,6 +21,7 @@ from .utils import (
     extract_tweet_id,
     format_masked_link,
     has_blur_emoji,
+    is_problem_child,
 )
 
 
@@ -359,7 +360,7 @@ class TweetArchiveMixin:
             return True
 
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in original_msg.role_mentions) or has_blur_emoji(original_msg.content)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in original_msg.role_mentions) or has_blur_emoji(original_msg.content) or is_problem_child(original_msg.author)
         orig_link_matches = extract_link_matches(original_msg.content)
         is_orig_spoilered = any(
             _is_link_spoilered(original_msg.content, m)

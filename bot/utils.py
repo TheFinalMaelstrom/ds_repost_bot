@@ -6,6 +6,7 @@ import discord
 
 from .config import (
     BLUR_EMOJIS,
+    PROBLEM_CHILD_ROLE_ID,
     DEAD_TWEET_KEYWORDS,
     SOCIAL_LINK_RE,
     TIKTOK_NO_MEDIA_BLOCK_KEYWORDS,
@@ -117,6 +118,14 @@ def all_social_links_spoilered(text: str) -> bool:
 def _normalize_emoji(text: str) -> str:
     """Strips invisible variation selectors so emojis match reliably."""
     return text.replace("\ufe0f", "")
+
+def is_problem_child(user) -> bool:
+    """True if the user is a guild Member holding PROBLEM_CHILD_ROLE_ID."""
+    roles = getattr(user, "roles", None)
+    if not roles:
+        return False
+    return any(r.id == PROBLEM_CHILD_ROLE_ID for r in roles)
+
 
 def has_blur_emoji(text: str) -> bool:
     """True if text contains a !t command with a blur-triggering emoji (e.g. !t <blood drop>)."""

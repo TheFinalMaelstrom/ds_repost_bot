@@ -39,6 +39,7 @@ from .utils import (
     fix_social_links,
     format_masked_link,
     has_blur_emoji,
+    is_problem_child,
 )
 
 
@@ -400,7 +401,7 @@ class MyClient(
         else:
             fixed_links = await asyncio.gather(*(self.fix_any_link(url) for _, url, _ in picked))
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions) or has_blur_emoji(replied_msg.content)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in replied_msg.role_mentions) or has_blur_emoji(replied_msg.content) or is_problem_child(replied_msg.author) or is_problem_child(message.author)
         display_links: list[str] = []
         for (idx, _, url_match), fixed_link in zip(picked, fixed_links):
             is_blurred = has_blur_role or _is_link_spoilered(replied_msg.content, url_match)
@@ -427,7 +428,7 @@ class MyClient(
         if len(link_matches) < 2:
             return
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content) or is_problem_child(message.author)
         has_gelbooru = any(extract_gelbooru_post_id(url) for url, _ in link_matches)
 
         async def _get_pings():
@@ -491,7 +492,7 @@ class MyClient(
         if not post_id:
             return
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content) or is_problem_child(message.author)
         should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
         merge_mode = bool(re.search(r'(?:^|\s)!m(?:\s|$)', message.content, re.IGNORECASE))
         pre_translate = bool(re.search(r'(?:^|\s)!en(?:\s|$)', message.content, re.IGNORECASE))
@@ -667,7 +668,7 @@ class MyClient(
         if fixed_url == raw_url:
             return
 
-        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content)
+        has_blur_role = any(r.id == BLUR_ROLE_ID for r in message.role_mentions) or has_blur_emoji(message.content) or is_problem_child(message.author)
         should_blur = has_blur_role or _is_link_spoilered(message.content, url_match)
         display_url = format_masked_link(1, fixed_url, spoiler=should_blur)
 
@@ -694,6 +695,171 @@ class MyClient(
             self._schedule_tnktok_check(sent_msg)
 
         self._issue_suppression_token(message, source="relay", reply_id=first_reply_id)
+
+    async def handle_problem_child_attachments(self, message: Message, is_test: bool = False) -> bool:
+        """
+        Handles non-link attachments from members with PROBLEM_CHILD_ROLE_ID:
+        - Properly spoilered images/videos -> untouched.
+        - Any unspoilered video -> delete without reposting and notify user via DM
+          (falls back to an 8s auto-deleting channel reply if DMs are closed).
+        - Unspoilered image(s) (no unspoilered videos) -> download, delete original,
+          and repost in the same Components V2 card format with media blurred.
+        Returns True if the message was intercepted.
+        """
+        image_exts = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "avif"}
+        video_exts = {"mp4", "webm", "mov", "mkv", "avi", "m4v", "mpeg", "mpg"}
+
+        def _kind(att: discord.Attachment) -> str:
+            ct = (att.content_type or "").lower()
+            if ct.startswith("image/"):
+                return "image"
+            if ct.startswith("video/"):
+                return "video"
+            ext = att.filename.rsplit(".", 1)[-1].lower() if "." in att.filename else ""
+            if ext in image_exts:
+                return "image"
+            if ext in video_exts:
+                return "video"
+            return "other"
+
+        classified = [(att, _kind(att)) for att in message.attachments]
+        has_unspoilered_video = any(k == "video" and not att.is_spoiler() for att, k in classified)
+        has_unspoilered_image = any(k == "image" and not att.is_spoiler() for att, k in classified)
+
+        if not has_unspoilered_video and not has_unspoilered_image:
+            return False
+
+        # Case 1: Any unspoilered video -> delete without reposting + private notice
+        if has_unspoilered_video:
+            caption = (message.content or "").strip()
+            try:
+                await message.delete()
+            except discord.Forbidden:
+                print(f"[problem child] Missing 'Manage Messages' to delete video from {message.author} ({message.author.id})")
+                return True
+            except discord.NotFound:
+                return True
+            except discord.HTTPException as e:
+                print(f"[problem child] Failed to delete video msg {message.id}: HTTP {e.status}: {e}")
+                return True
+
+            notice = (
+                f"\u26a0\ufe0f Your message in {message.channel.mention} was deleted because videos "
+                "must be **spoiler-tagged** before sending.\n"
+                "Please re-upload the video marked as a **spoiler** (click the eye icon on the attachment before sending)."
+            )
+            if caption:
+                notice += f"\n\nYour caption:\n> {caption[:1000]}"
+
+            try:
+                await message.author.send(notice)
+            except (discord.Forbidden, discord.HTTPException):
+                try:
+                    await message.channel.send(
+                        f"\u26a0\ufe0f {message.author.mention} Your video was deleted ? please **spoiler-tag** videos before sending.",
+                        delete_after=8,
+                        allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+                    )
+                except discord.HTTPException:
+                    pass
+
+            print(f"[problem child] Deleted unspoilered video from {message.author} ({message.author.id})")
+            return True
+
+        # Case 2: Unspoilered image(s), no unspoilered videos -> download, delete, repost as V2 card
+        media_atts = [(att, k) for att, k in classified if k in ("image", "video")]
+        other_atts = [att for att, k in classified if k == "other"]
+
+        files_to_send: list[discord.File] = []
+        gallery_items: list[discord.MediaGalleryItem] = []
+
+        for i, (att, k) in enumerate(media_atts):
+            ext = att.filename.rsplit(".", 1)[-1].lower() if "." in att.filename else ("mp4" if k == "video" else "png")
+            safe_ext = "".join(ch for ch in ext if ch.isalnum())[:8] or ("mp4" if k == "video" else "png")
+            safe_name = f"media_{i}.{safe_ext}"
+            try:
+                f = await att.to_file(spoiler=True, filename=safe_name, description=att.description)
+            except Exception as e:
+                print(f"[problem child] Failed to download attachment {att.filename}: {e}")
+                continue
+            files_to_send.append(f)
+            gallery_items.append(
+                discord.MediaGalleryItem(
+                    media=f"attachment://{f.filename}",
+                    description=att.description[:1024] if att.description else None,
+                    spoiler=True,
+                )
+            )
+
+        for i, att in enumerate(other_atts):
+            try:
+                files_to_send.append(await att.to_file(spoiler=att.is_spoiler()))
+            except Exception as e:
+                print(f"[problem child] Failed to download other attachment {att.filename}: {e}")
+
+        if not gallery_items:
+            return False
+
+        reply_ref = (
+            message.reference.to_message_reference(fail_if_not_exists=False)
+            if message.reference and message.reference.message_id
+            else None
+        )
+
+        try:
+            await message.delete()
+        except discord.Forbidden:
+            print(f"[problem child] Missing 'Manage Messages' to delete image from {message.author} ({message.author.id})")
+            return True
+        except discord.NotFound:
+            return True
+        except discord.HTTPException as e:
+            print(f"[problem child] Failed to delete image msg {message.id}: HTTP {e.status}: {e}")
+            return True
+
+        clean_name = message.author.display_name.replace("\n", " ").replace("\r", " ").strip()
+        caption = (message.content or "").strip()
+        if is_test:
+            caption = re.sub(r'^\s*!test\s*', '', caption, count=1, flags=re.IGNORECASE).strip()
+
+        displays: list[discord.ui.TextDisplay] = [
+            discord.ui.TextDisplay(f"**{clean_name}** \u2022 @{message.author.name}")
+        ]
+        if caption:
+            if len(caption) > 3500:
+                caption = caption[:3499].rstrip() + "\u2026"
+            displays.append(discord.ui.TextDisplay(caption))
+
+        view = discord.ui.LayoutView(timeout=None)
+        container = discord.ui.Container()
+        container.add_item(
+            discord.ui.Section(
+                *displays,
+                accessory=SmallThumbnail(
+                    media=message.author.display_avatar.url,
+                    description=message.author.name,
+                    spoiler=False,
+                ),
+            )
+        )
+        container.add_item(discord.ui.MediaGallery(*gallery_items))
+        ts = int(message.created_at.timestamp())
+        container.add_item(discord.ui.TextDisplay(f"-# <t:{ts}:R> \u2022 Auto-censored"))
+        view.add_item(container)
+
+        try:
+            await message.channel.send(
+                view=view,
+                files=files_to_send,
+                reference=reply_ref,
+                allowed_mentions=discord.AllowedMentions.none(),
+                silent=is_test,
+            )
+            print(f"[problem child] Reposted censored image(s) from {message.author} ({message.author.id})")
+        except discord.HTTPException as e:
+            print(f"[problem child] Failed to repost censored image(s) from {message.author}: HTTP {e.status}: {e}")
+
+        return True
 
     async def on_message(self, message: Message):
         if message.author == self.user or message.guild is None:
@@ -751,6 +917,11 @@ class MyClient(
         links = extract_links(message.content)
         has_unhide_cmd = bool(re.search(r'(?:^|\s)!u(?:\s|$)', message.content, re.IGNORECASE))
 
+        # Problem child non-link media interception
+        if not links and message.attachments and is_problem_child(message.author):
+            if await self.handle_problem_child_attachments(message, is_test=is_test):
+                return
+
         if len(links) >= 2 and not has_unhide_cmd:
             await self.handle_batch_links_message(message, is_test=is_test)
             return
@@ -779,7 +950,7 @@ class MyClient(
         # ==========================================
         # 5. SINGLE-LINK BLUR ROLE HANDLING
         # ==========================================
-        has_blur_role = any(role.id == BLUR_ROLE_ID for role in message.role_mentions) or has_blur_emoji(message.content)
+        has_blur_role = any(role.id == BLUR_ROLE_ID for role in message.role_mentions) or has_blur_emoji(message.content) or is_problem_child(message.author)
         has_social_link = bool(SOCIAL_LINK_RE.search(message.content))
         links_all_spoilered = all_social_links_spoilered(message.content)
 
