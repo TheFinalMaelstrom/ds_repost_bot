@@ -107,7 +107,7 @@ SOCIAL_LINK_RE = re.compile(
     r'https?://(?:'
     r'(?:[a-z0-9-]+\.)?(?:twitter\.com|x\.com|cunnyx\.com|fixvx\.com|vxtwitter\.com|fxtwitter\.com|fixupx\.com|twittpr\.com|girlcockx\.com|stupidpenisx\.com)|'
     r'(?:[a-z0-9-]+\.)?(?:tiktok\.com|tnktok\.com|kktiktok\.com|vxtiktok\.com|fxtiktok\.com)|'
-    r'(?:[a-z0-9-]+\.)?(?:instagram\.com|toinstagram\.com|ddinstagram\.com|kkinstagram\.com|eeinstagram\.com|vxinstagram\.com)|'
+    r'(?:[a-z0-9-]+\.)?(?:instagram\.com|oginstagram\.com|toinstagram\.com|ddinstagram\.com|kkinstagram\.com|eeinstagram\.com|vxinstagram\.com)|'
     r'(?:[a-z0-9-]+\.)?(?:reddit\.com|vxreddit\.com|rxddit\.com|ddreddit\.com)'
     r')',
     re.IGNORECASE,

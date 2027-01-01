@@ -23,6 +23,7 @@ from .roles_ui import CommandsMenuView, MainRoleMenuView
 from .suppression import SuppressionMixin, SuppressionToken
 from .tweet_archive import TweetArchiveMixin
 from .twitter_fixer import (
+    SmallThumbnail,
     TweetData,
     TwitterFixerMixin,
     _has_translatable_text,

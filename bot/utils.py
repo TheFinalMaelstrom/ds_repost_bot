@@ -66,7 +66,7 @@ def fix_social_links(text: str) -> str:
     )
     text = re.sub(
         r'https?://(?:www\.)?instagram\.com',
-        'https://toinstagram.com',
+        'https://oginstagram.com',
         text,
         flags=re.IGNORECASE,
     )
